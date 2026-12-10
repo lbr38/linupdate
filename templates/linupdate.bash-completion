@@ -1,0 +1,96 @@
+# shellcheck shell=bash
+# Bash completion for linupdate, installed as /usr/share/bash-completion/completions/linupdate
+# Options must match src/controllers/args.py and the modules args.py (checked by .github/tests/test_bash_completion.py)
+
+# Available modules (same check as Module.exists())
+_linupdate_modules()
+{
+    local dir name
+    for dir in /opt/linupdate/src/controllers/module/*/; do
+        name=$(basename "$dir")
+        if [ -f "${dir}${name}.py" ]; then
+            echo "$name"
+        fi
+    done
+}
+
+# Complete the arguments given after --mod-configure MODULE
+_linupdate_module()
+{
+    local module="$1" cur="$2" prev="$3" opts values
+
+    case "$module" in
+        reposerver)
+            opts="--help --url --api-key --ip --verify-ssl --behind-nat --public-ip
+                  --get-packages-conf-from-reposerver --get-repos-from-reposerver --remove-existing-repos --source-repo-format
+                  --agent-enable --agent-listen-enable --register --unregister
+                  --get-profile-packages-conf --get-profile-repos --send-general-info --send-packages-info --send-all-info"
+            case "$prev" in
+                --verify-ssl|--behind-nat|--get-packages-conf-from-reposerver|--get-repos-from-reposerver|--remove-existing-repos|--agent-enable|--agent-listen-enable)
+                    values="true false" ;;
+                --public-ip) values="auto" ;;
+                --source-repo-format) values="legacy deb822" ;;
+                --url|--api-key|--ip) values="" ;;
+                *) values="$opts" ;;
+            esac
+            ;;
+        *)
+            return
+            ;;
+    esac
+
+    if [[ "$cur" == -* ]]; then
+        values="$opts"
+    fi
+
+    mapfile -t COMPREPLY < <(compgen -W "$values" -- "$cur")
+}
+
+_linupdate()
+{
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local opts values i
+
+    COMPREPLY=()
+
+    # Everything after --mod-configure MODULE belongs to the module
+    for (( i = 1; i < COMP_CWORD; i++ )); do
+        case "${COMP_WORDS[i]}" in
+            --mod-configure|-mc|--mod-exec|-me)
+                if (( COMP_CWORD == i + 1 )); then
+                    mapfile -t COMPREPLY < <(compgen -W "$(_linupdate_modules)" -- "$cur")
+                else
+                    _linupdate_module "${COMP_WORDS[i+1]}" "$cur" "$prev"
+                fi
+                return
+                ;;
+        esac
+    done
+
+    opts="--help --version --debug --show-config --profile --env
+          --mail-enable --mail-recipient --mail-smtp-host --mail-smtp-port --log-retention-days --hostname
+          --update --dist-upgrade --dry-run --keep-oldconf --clear-cache --assume-yes --check-updates --ignore-exclusions
+          --exit-on-package-update-error --reboot --exclude --exclude-major --service-reload --service-restart
+          --mod-list --mod-enable --mod-disable --mod-configure --mod-exec
+          --cpu-priority --memory-limit --oom-score"
+
+    case "$prev" in
+        --mail-enable|--exit-on-package-update-error) values="true false" ;;
+        --cpu-priority) values="high medium low" ;;
+        --mod-enable|--mod-disable) values="$(_linupdate_modules)" ;;
+        # Free values: nothing to propose
+        --profile|-p|--env|-e|--mail-recipient|--mail-smtp-host|--mail-smtp-port|--log-retention-days|--hostname|\
+        --update|-u|--exclude|--exclude-major|--service-reload|--service-restart|--memory-limit|--oom-score)
+            values="" ;;
+        *) values="$opts" ;;
+    esac
+
+    if [[ "$cur" == -* ]]; then
+        values="$opts"
+    fi
+
+    mapfile -t COMPREPLY < <(compgen -W "$values" -- "$cur")
+}
+
+complete -F _linupdate linupdate

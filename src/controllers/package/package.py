@@ -8,6 +8,7 @@
 import fnmatch
 import re
 from pathlib import Path
+from typing import Optional
 from tabulate import tabulate
 from colorama import Fore, Style
 
@@ -76,9 +77,8 @@ class Package:
                     if exclude_on_major_update:
                         # The pattern must match the whole package name (e.g. 'nginx' does not match 'nginx-common')
                         if re.fullmatch(self.exclusion_regex(exclude_on_major_update), package['name']):
-                            # Retrieve the first digit of the current and available versions
-                            # If the first digit is different then it is a major update, exclude the package
-                            if package['current_version'].split('.')[0] != package['target_version'].split('.')[0]:
+                            # If the epoch or the first number of the version changes, it is a major update, exclude the package
+                            if self.is_major_update(package['current_version'], package['target_version']):
                                 self.my_package_manager_controller.exclude(package['name'])
                                 install = False
                                 install_decision_message = '✕ (excluded)'
@@ -98,6 +98,33 @@ class Package:
             del configuration, exclude_always, exclude_on_major_update, system_exclusions
         except Exception as e:
             raise LinupdateException('error while excluding packages: ' + str(e)) from e
+
+
+    @staticmethod
+    def major_version(version: str) -> tuple:
+        """Return the epoch and the major version (first number of the upstream version) of a deb or rpm version
+
+        The version is '[epoch:]upstream[-revision]' (deb) or '[epoch:]version-release.arch' (rpm): the epoch is 0 when
+        omitted, the revision or the release and architecture are ignored, and the major version is None when the upstream
+        version holds no number. e.g. '2:101+0~20261021.78+debian12~1' gives (2, 101), '1.24.0-9.el9.x86_64' gives (0, 1)
+        """
+        epoch = 0
+        match = re.match(r'(\d+):(.*)', version)
+
+        if match:
+            epoch = int(match.group(1))
+            version = match.group(2)
+
+        # The revision (deb) or the release and architecture (rpm) follow the last dash, the upstream version cannot hold
+        # a dash without them
+        number = re.search(r'\d+', version.rsplit('-', 1)[0])
+
+        return epoch, int(number.group()) if number else None
+
+
+    def is_major_update(self, current_version: str, target_version: str) -> bool:
+        """Return True if the target version changes the epoch or the major version of the current version"""
+        return self.major_version(current_version) != self.major_version(target_version)
 
 
     @staticmethod
@@ -174,6 +201,77 @@ class Package:
             raise LinupdateException('error while clearing package cache: ' + str(e)) from e
 
 
+    def get_package_to_update(self, package: dict, security_packages_set: set):
+        """Return the entry of a package of a list of specific packages to update, None if there is nothing to update
+
+        The package gives its name (--update parameter), and optionally the version to update to (target_version, e.g. from a
+        reposerver request). The current version and the source repository are always read on the system, the target version
+        is the available one when none is given
+        """
+        name = package['name']
+
+        # The name is passed to the package manager commands: only the characters of a deb or rpm package name are allowed (and
+        # ':' for the architecture of a deb package, e.g. 'libc6:i386'), it must not start with '-' (taken as an option),
+        # otherwise mark the package as not to install
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+:-]*', name):
+            return {
+                'name': '-',
+                'current_version': '-',
+                'target_version': '-',
+                'repository': '-',
+                'security': False,
+                'install': False,
+                'install_decision_message': '✕ Invalid package name'
+            }
+
+        # If package is not installed, mark it as not to install
+        if not self.my_package_manager_controller.is_installed(name):
+            return {
+                'name': name,
+                'current_version': '-',
+                'target_version': '-',
+                'repository': '-',
+                'security': False,
+                'install': False,
+                'install_decision_message': '✕ Package is not installed'
+            }
+
+        current_version = self.my_package_manager_controller.get_current_version(name)
+        requested_version = package.get('target_version', '')
+
+        # The version requested is passed to the package manager commands: only the characters of a deb or rpm version are
+        # allowed ([epoch:]version[-release][.arch]), otherwise mark the package as not to install
+        if requested_version and (not isinstance(requested_version, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+~^:_-]*', requested_version)):
+            return {
+                'name': name,
+                'current_version': current_version,
+                'target_version': '-',
+                'repository': '-',
+                'security': False,
+                'install': False,
+                'install_decision_message': '✕ Invalid target version'
+            }
+
+        if requested_version:
+            target_version = requested_version
+        else:
+            target_version = self.my_package_manager_controller.get_available_version(name)
+
+        # If current version or target version have not been found, or if they are the same, there is nothing to update
+        if current_version == '' or target_version == '' or current_version == target_version:
+            return None
+
+        return {
+            'name': name,
+            'current_version': current_version,
+            'target_version': target_version,
+            'repository': self.my_package_manager_controller.get_source_repository(name, target_version),
+            'security': name in security_packages_set,
+            'install': True,
+            'install_decision_message': ''
+        }
+
+
     def update(self,
         packages_list: list = [],
         assume_yes: bool = False,
@@ -235,60 +333,11 @@ class Package:
                 # Retrieve the set of packages that have a security update available (single call)
                 security_packages_set = self.my_package_manager_controller.get_security_packages_set()
 
-                # For each package in the list, if no current version or target version is provided, retrieve it
-                # This is the case when the user uses the --update parameter
                 for package in packages_list:
-                    # Default values
-                    current_version = ''
-                    target_version = ''
-                    repository = ''
-                    security = False
-                    install = True
-                    install_decision_message = ''
+                    package_to_update = self.get_package_to_update(package, security_packages_set)
 
-                    # First, check if package is installed, if not skip it
-                    is_installed = self.my_package_manager_controller.is_installed(package['name'])
-
-                    # If package is not installed, mark it as not to install
-                    if not is_installed:
-                        current_version = '-'
-                        target_version = '-'
-                        repository = '-'
-                        install = False
-                        install_decision_message = '✕ Package is not installed'
-
-                    # If package is installed, retrieve the current and target versions
-                    if is_installed:
-                        if 'current_version' not in package:
-                            current_version = self.my_package_manager_controller.get_current_version(package['name'])
-                        if 'target_version' not in package:
-                            target_version = self.my_package_manager_controller.get_available_version(package['name'])
-
-                        # If current version or target version have not been found, skip the package
-                        if current_version == '' or target_version == '':
-                            continue
-
-                        # If current version and target version are the same, skip the package
-                        if current_version == target_version:
-                            continue
-
-                        # Retrieve the source repository
-                        if 'repository' not in package:
-                            repository = self.my_package_manager_controller.get_source_repository(package['name'], target_version)
-
-                        # Detect if this is a security update
-                        security = package['name'] in security_packages_set
-
-                    # Add the package to the list
-                    packages_list_temp.append({
-                        'name': package['name'],
-                        'current_version': current_version,
-                        'target_version': target_version,
-                        'repository': repository,
-                        'security': security,
-                        'install': install,
-                        'install_decision_message': install_decision_message
-                    })
+                    if package_to_update is not None:
+                        packages_list_temp.append(package_to_update)
 
                 self.packages_to_update_list = packages_list_temp
 
@@ -455,14 +504,22 @@ class Package:
             raise LinupdateException('Critical error: package update failed')
 
 
-    def get_history(self, order) -> list:
-        """Return history items (log file or history Ids) for a specific order"""
-        return self.my_package_manager_controller.get_history(order)
+    def get_history(self) -> list:
+        """Return the history entries (log files or history Ids), the newest first"""
+        with self.package_lock(shared=True):
+            return self.my_package_manager_controller.get_history()
 
 
-    def parse_history(self, entries, entries_limit) -> list:
-        """Parse history entries"""
-        return self.my_package_manager_controller.parse_history(entries, entries_limit)
+    def parse_history(self, entries: list, latest_event: Optional[dict] = None) -> list:
+        """Parse the history entries, given the newest first, and return their events, the oldest first
+
+        latest_event: start date and time of the last event received by the reposerver, the parsing stops at its entry
+
+        Under the shared lock, as the other queries: with dnf, one command per history entry, which would make the
+        commands of an update run meanwhile wait for each of them
+        """
+        with self.package_lock(shared=True):
+            return self.my_package_manager_controller.parse_history(entries, latest_event)
 
 
     def package_lock(self, shared: bool = False) -> Lock:

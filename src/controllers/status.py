@@ -2,12 +2,15 @@
 
 """Console status message shared across the application."""
 
+import threading
+
 class StatusManager:
     """Singleton holding the current console status message."""
     _instance = None
     _status = None
     _saved_message = None
     _current_message = None  # To track the current message
+    _thread_messages = {}  # Last message of each thread, even without status displayed
 
     def __new__(cls) -> 'StatusManager':
         """Singleton pattern to ensure only one instance exists"""
@@ -21,6 +24,9 @@ class StatusManager:
 
     def update(self, message: str) -> None:
         """Update the status message"""
+        # Also kept for the current thread when no status is displayed (e.g. progress of a reposerver agent request)
+        self._thread_messages[threading.get_ident()] = message
+
         if self._status:
             self._status.update(message)
             self._current_message = message  # Save the current message
@@ -40,6 +46,14 @@ class StatusManager:
             self._status.update(self._saved_message)
             self._current_message = self._saved_message
             self._saved_message = None  # Clear saved message after restore
+
+    def get_thread_message(self, thread_id: int) -> str:
+        """Return the last status message of a thread, None if it has none"""
+        return self._thread_messages.get(thread_id)
+
+    def clear_thread_message(self) -> None:
+        """Forget the last status message of the current thread"""
+        self._thread_messages.pop(threading.get_ident(), None)
 
     def clear(self) -> None:
         """Clear the status object reference"""

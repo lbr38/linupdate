@@ -38,6 +38,16 @@ class FakeVersion:
         self._cand = SimpleNamespace(file_list=[(package_file, 0) for package_file in package_files])
 
 
+class FakeInstalledVersion(FakeVersion):
+    """apt.package.Version of an installed package, with its architecture, source package and record (dpkg status)"""
+    def __init__(self, version, arch, source_name, source_version, record) -> None:
+        super().__init__(version, [STATUS_FILE])
+        self.architecture = arch
+        self.source_name = source_name
+        self.source_version = source_version
+        self.record = record
+
+
 class FakePackage:
     """Minimal apt.package.Package"""
     def __init__(self, name, installed=None, candidate=None) -> None:
@@ -201,6 +211,34 @@ def test_source_repository_of_a_package_version(use_cache) -> None:
     assert apt.get_source_repository('nginx', '2.0') == REPO_URL
     assert apt.get_source_repository('nginx', '3.0') == 'Unknown'
     assert apt.get_source_repository('unknown', '1.0') == 'Unknown'
+
+
+def test_installed_packages_with_their_details(use_cache) -> None:
+    """Installed packages only, sorted by name: name and version as before, then architecture, source package and maintainer"""
+    cache = use_cache(FakeCache([
+        FakePackage('libc6:i386', installed=FakeInstalledVersion(
+            '2.36-9+deb12u10', 'i386', 'glibc', '2.36-9+deb12u10', {'Maintainer': 'GNU Libc Maintainers <debian-glibc@lists.debian.org>'})),
+        FakePackage('bind9-libs', installed=FakeInstalledVersion(
+            '1:9.18.33-1~deb12u2', 'amd64', 'bind9', '1:9.18.33-1~deb12u2', {'Maintainer': 'Debian DNS Team <team+dns@tracker.debian.org>'})),
+        FakePackage('cowsay', candidate=FakeVersion('3.0', [REPO_FILE])),
+        FakePackage('local-tool', installed=FakeInstalledVersion('1.0+b1', 'all', 'local-tool-src', '1.0', {})),
+    ]))
+
+    assert Apt().get_installed_packages() == [
+        {'name': 'bind9-libs', 'version': '1:9.18.33-1~deb12u2', 'arch': 'amd64', 'source_name': 'bind9',
+         'source_version': '1:9.18.33-1~deb12u2', 'maintainer': 'Debian DNS Team <team+dns@tracker.debian.org>'},
+        {'name': 'libc6:i386', 'version': '2.36-9+deb12u10', 'arch': 'i386', 'source_name': 'glibc',
+         'source_version': '2.36-9+deb12u10', 'maintainer': 'GNU Libc Maintainers <debian-glibc@lists.debian.org>'},
+        {'name': 'local-tool', 'version': '1.0+b1', 'arch': 'all', 'source_name': 'local-tool-src', 'source_version': '1.0', 'maintainer': ''},
+    ]
+    assert cache.closed
+
+
+def test_installed_package_without_readable_details(use_cache) -> None:
+    """Never blocking: a package whose details cannot be read is listed with its name and version only, as before"""
+    use_cache(FakeCache([FakePackage('nginx', installed=FakeVersion('1.0', [STATUS_FILE]))]))
+
+    assert Apt().get_installed_packages() == [{'name': 'nginx', 'version': '1.0'}]
 
 
 def test_available_packages_lists_upgraded_packages_only(use_cache) -> None:

@@ -7,5 +7,6 @@ main:
     smtp_host: localhost
     smtp_port: 25
   log_retention_days: 180
+  hostname: ''
 modules:
   enabled: []
