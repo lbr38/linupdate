@@ -4,13 +4,19 @@
 
 # Import libraries
 from pathlib import Path
+import re
 import shutil
 import yaml
 from colorama import Style
 
 # Import classes
 from src.controllers.yaml import Yaml
+from src.controllers.system import System
 from src.controllers.linupdate_exception import LinupdateException
+
+# Hostname: dot separated labels of letters, digits, '-' and '_' ('-' neither first nor last), 253 characters max
+HOSTNAME_LABEL = r'[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?'
+HOSTNAME_REGEX = re.compile(r'^' + HOSTNAME_LABEL + r'(\.' + HOSTNAME_LABEL + r')*$')
 
 class Config:
     """Read, check and write the main linupdate configuration."""
@@ -114,6 +120,15 @@ class Config:
             if 'log_retention_days' not in configuration['main']:
                 configuration['main']['log_retention_days'] = 180
                 write_config = True
+
+            # If main.hostname is not set, default to '' (auto-detected)
+            if 'hostname' not in configuration['main']:
+                configuration['main']['hostname'] = ''
+                write_config = True
+
+            # Check if main.hostname is valid
+            if configuration['main']['hostname'] and not self.is_valid_hostname(configuration['main']['hostname']):
+                raise LinupdateException('main.hostname key is not a valid hostname in ' + self.config_file)
 
             # Check if modules is set
             if 'modules' not in configuration:
@@ -605,6 +620,40 @@ class Config:
         configuration = self.get_conf()
 
         configuration['main']['log_retention_days'] = days_int
+
+        # Write config file
+        self.write_conf(configuration)
+
+
+    def is_valid_hostname(self, hostname) -> bool:
+        """Return true if hostname is a valid hostname or FQDN"""
+        return isinstance(hostname, str) and len(hostname) <= 253 and HOSTNAME_REGEX.match(hostname) is not None
+
+
+    def get_hostname(self) -> str:
+        """Return the hostname identifying this host (reposerver, mail, logs): main.hostname if set, else the detected FQDN"""
+        # Get current configuration
+        configuration = self.get_conf()
+
+        hostname = configuration['main'].get('hostname')
+
+        if hostname:
+            return str(hostname)
+
+        return System().get_fqdn()
+
+
+    def set_hostname(self, hostname: str) -> None:
+        """Set hostname in config file, 'None' to auto-detect it"""
+        if hostname == 'None':
+            hostname = ''
+
+        if hostname and not self.is_valid_hostname(hostname):
+            raise LinupdateException('invalid hostname ' + str(hostname))
+
+        configuration = self.get_conf()
+
+        configuration['main']['hostname'] = hostname
 
         # Write config file
         self.write_conf(configuration)

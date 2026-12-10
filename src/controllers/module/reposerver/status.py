@@ -3,7 +3,7 @@
 """Host status and packages information sent to the reposerver."""
 
 # Import libraries
-import socket
+from typing import Optional
 from colorama import Fore, Style
 
 # Import classes
@@ -13,11 +13,14 @@ from src.controllers.app.config import Config
 from src.controllers.module.reposerver.config import Config as ReposerverConfig
 from src.controllers.exit import Exit
 from src.controllers.package.package import Package
-from src.controllers.http_request import HttpRequest
+from src.controllers.http_request import HttpRequest, HttpRequestError, API_PATH
 from src.controllers.linupdate_exception import LinupdateException
 
 class Status:
     """Send host and packages information to the reposerver."""
+    # Details of the installed packages sent besides their name and version, when the package manager gives them
+    PACKAGE_DETAILS = ('arch', 'source_name', 'source_version', 'maintainer', 'vendor', 'modularity_label')
+
     def __init__(self) -> None:
         self.system_controller           = System()
         self.app_controller              = App()
@@ -37,10 +40,11 @@ class Status:
             token = self.reposerver_config_controller.get_token()
 
             data = {
-                'hostname': socket.getfqdn(),
+                'hostname': self.config_controller.get_hostname(),
                 'os_family': self.system_controller.get_os_family(),
                 'os': self.system_controller.get_os_name(),
                 'os_version': self.system_controller.get_os_version(),
+                'os_release': self.system_controller.get_os_release(),
                 'type': self.system_controller.get_virtualization(),
                 'kernel': self.system_controller.get_kernel(),
                 'arch': self.system_controller.get_arch(),
@@ -77,7 +81,7 @@ class Status:
 
         try:
             self.http_request_controller.quiet = False
-            self.http_request_controller.put(url + '/api/v2/host/status', auth_id, token, data, 5, 10)
+            self.http_request_controller.put(url + API_PATH + '/hosts/me/status', auth_id, token, data, 5, 10)
         except Exception as e:
             raise LinupdateException('error while sending general status to reposerver: ' + str(e)) from e
 
@@ -154,7 +158,7 @@ class Status:
         print('▪ Sending available packages to ' + Fore.YELLOW + url + Style.RESET_ALL + ':')
 
         self.http_request_controller.quiet = False
-        self.http_request_controller.put(url + '/api/v2/host/packages/available', auth_id, token, data, 5, 10)
+        self.http_request_controller.put(url + API_PATH + '/hosts/me/packages/available', auth_id, token, data, 5, 10)
 
         del url, auth_id, token, packages, data, packages_list
 
@@ -180,10 +184,11 @@ class Status:
                     if package['name'] == '' or package['version'] == '':
                         continue
 
-                    packages_list.append({
-                        'name': package['name'],
-                        'version': package['version']
-                    })
+                    # Name and version, then the details given by the package manager (since linupdate 3.18.0, ignored by older
+                    # reposervers): architecture, source package, maintainer (apt) or vendor and modularity label (dnf)
+                    item = {'name': package['name'], 'version': package['version']}
+                    item.update({key: package[key] for key in self.PACKAGE_DETAILS if key in package})
+                    packages_list.append(item)
 
             # Convert to JSON
             data = {
@@ -198,30 +203,28 @@ class Status:
         print('▪ Sending installed packages to ' + Fore.YELLOW + url + Style.RESET_ALL + ':')
 
         self.http_request_controller.quiet = False
-        self.http_request_controller.put(url + '/api/v2/host/packages/installed', auth_id, token, data, 5, 10)
+        self.http_request_controller.put(url + API_PATH + '/hosts/me/packages/installed', auth_id, token, data, 5, 10)
 
         del url, auth_id, token, packages, data
 
 
-    def send_packages_history(self, entries_limit: int = 999999) -> None:
-        """Send packages history (installed, removed, upgraded, downgraded, etc.)"""
+    def send_packages_history(self) -> None:
+        """Send the packages history entries (installed, removed, upgraded, downgraded, etc.) that the reposerver has not
+        received yet"""
         # Retrieve URL, ID and token
         url = self.reposerver_config_controller.get_url()
         auth_id = self.reposerver_config_controller.get_id()
         token = self.reposerver_config_controller.get_token()
 
-        # History parsing will start from the oldest to the newest
-        history_order = 'oldest'
-
         print('\n▪ Building packages history...')
 
-        # If limit is set (not the default 999999), history parsing will start from the newest to the oldest
-        if entries_limit != 999999:
-            history_order = 'newest'
+        # The history is parsed from the newest entry to the one of the last event received by the reposerver, the
+        # whole history if there is no such event
+        latest_event = self.get_latest_packages_event(url, auth_id, token)
 
         try:
-            # Retrieve history Ids or files
-            history_entries = self.package_controller.get_history(history_order)
+            # Retrieve history Ids or files, the newest first
+            history_entries = self.package_controller.get_history()
         except Exception as e:
             raise LinupdateException('error while retrieving history: ' + str(e)) from e
 
@@ -230,23 +233,40 @@ class Status:
             print(' no history found')
             return
 
-        # Parse history files / Ids
+        # Parse history files / Ids, the events are returned the oldest first, the order in which the reposerver must
+        # receive them
         try:
-            events = {}
-            events['events'] = self.package_controller.parse_history(history_entries, entries_limit)
-
-            # debug only: print pretty json
-            # import json
-            # r = json.dumps(events)
-            # json_object = json.loads(r)
-            # json_formatted_str = json.dumps(json_object, indent=2)
-            # print(json_formatted_str)
+            events = self.package_controller.parse_history(history_entries, latest_event)
         except Exception as e:
             raise LinupdateException('could not parse packages history: ' + str(e)) from e
+
+        if len(events) == 0:
+            print(' no new history entry to send')
+            return
 
         print('▪ Sending packages events to ' + Fore.YELLOW + url + Style.RESET_ALL + ':')
 
         self.http_request_controller.quiet = False
-        self.http_request_controller.put(url + '/api/v2/host/packages/event', auth_id, token, events, 5, 10)
+        self.http_request_controller.put(url + API_PATH + '/hosts/me/packages/events', auth_id, token, {'events': events}, 5, 10)
 
-        del url, auth_id, token, history_order, history_entries, events
+        del url, auth_id, token, latest_event, history_entries, events
+
+
+    def get_latest_packages_event(self, url: str, auth_id: str, token: str) -> Optional[dict]:
+        """Return the start date and time of the last packages event received by the reposerver from this host
+        ({'date': 'YYYY-MM-DD', 'time': 'HH:MM:SS'}), None if it has none (e.g. new or reset host) or does not tell it
+
+        Without this event, the whole history is sent: the reposerver ignores the events it already has
+        """
+        try:
+            latest_event = self.http_request_controller.get(url + API_PATH + '/hosts/me/packages/events/latest', auth_id, token, 5, 10)
+        except HttpRequestError as e:
+            # Route unknown by a reposerver older than Repomanager 6.5.0
+            if e.status_code in (404, 405):
+                return None
+            raise
+
+        if not isinstance(latest_event, dict) or not isinstance(latest_event.get('date'), str) or not isinstance(latest_event.get('time'), str):
+            return None
+
+        return {'date': latest_event['date'], 'time': latest_event['time']}

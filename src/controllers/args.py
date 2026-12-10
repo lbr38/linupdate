@@ -64,6 +64,8 @@ class Args:
             parser.add_argument("--mail-smtp-port", action="store", nargs='?', default="null")
             # Log retention period (days)
             parser.add_argument("--log-retention-days", action="store", nargs='?', default="null")
+            # Hostname
+            parser.add_argument("--hostname", action="store", nargs='?', default="null")
 
             # Packages to update list
             parser.add_argument("--update", "-u", action="store", nargs='?', default="null")
@@ -346,6 +348,22 @@ class Args:
                     my_exit.clean_exit()
                 except Exception as e:
                     raise ArgsException('Could not set log retention days: ' + str(e)) from e
+
+            #
+            # If --hostname param has been set
+            #
+            if args.hostname != "null":
+                try:
+                    if not args.hostname:
+                        print('Current hostname: ' + Fore.GREEN + my_app_config.get_hostname() + Style.RESET_ALL, end='\n\n')
+                    else:
+                        my_app_config.set_hostname(args.hostname)
+                        detected = ' (auto-detected)' if args.hostname == 'None' else ''
+                        print('Hostname set to ' + Fore.GREEN + my_app_config.get_hostname() + Style.RESET_ALL + detected, end='\n\n')
+
+                    my_exit.clean_exit()
+                except Exception as e:
+                    raise ArgsException('Could not set hostname: ' + str(e)) from e
 
             #
             # If --update param has been set
@@ -777,6 +795,13 @@ class Args:
                     ],
                     'option': 'DAYS',
                     'description': 'Print or set linupdate log retention period in days (default: 180)'
+                },
+                {
+                    'args': [
+                        '--hostname'
+                    ],
+                    'option': 'HOSTNAME',
+                    'description': 'Print or set the hostname identifying this host (reposerver, mail, logs), "None" to auto-detect it (default)'
                 },
                 {
                     'title': 'Update options'

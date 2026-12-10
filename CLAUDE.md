@@ -32,7 +32,7 @@ Run from the repository root:
 - Unit tests: `python3 -m pytest .github/tests -v`.
 - Pylint: `pylint --recursive=y . --fail-under=9.9` (config in `.pylintrc`).
 - Python 3.6 compatibility: `vermin --target=3.6- --violations --no-tips --no-parse-comments src linupdate.py service.py .github/tests`.
-- Shell scripts: `shellcheck -x .github/scripts/*.sh .github/workflows/packaging/deb/{preinst,postinst,prerm,postrm}`.
+- Shell scripts: `shellcheck -x .github/scripts/*.sh templates/linupdate.bash-completion .github/workflows/packaging/deb/{preinst,postinst,prerm,postrm}`.
 - Package build and install tests only run in CI (`build-and-test-deb.yml`, `build-and-test-rpm.yml`).
 
 ## Commits
