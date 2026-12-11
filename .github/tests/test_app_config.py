@@ -7,6 +7,7 @@ import pytest
 import yaml
 
 from src.controllers.app.config import Config
+from src.controllers.system import System
 from src.controllers.linupdate_exception import LinupdateException
 TEMPLATES_DIR = Path(__file__).resolve().parents[2] / 'templates'
 
@@ -109,6 +110,7 @@ def test_check_conf_adds_missing_defaults(app_config) -> None:
         del content['main']['mail']['smtp_host']
         del content['main']['mail']['smtp_port']
         del content['main']['log_retention_days']
+        del content['main']['hostname']
 
     edit_yaml(app_config.config_file, remove_optional_keys)
 
@@ -118,6 +120,7 @@ def test_check_conf_adds_missing_defaults(app_config) -> None:
     assert main['mail']['smtp_host'] == 'localhost'
     assert main['mail']['smtp_port'] == 25
     assert main['log_retention_days'] == 180
+    assert main['hostname'] == ''
 
 
 @pytest.mark.parametrize('key', ['profile', 'environment'])
@@ -138,4 +141,52 @@ def test_check_conf_rejects_missing_update_file(app_config, tmp_path) -> None:
     app_config.update_file = str(tmp_path / 'missing.yml')
 
     with pytest.raises(LinupdateException, match='is missing'):
+        app_config.check_conf()
+
+
+@pytest.mark.parametrize('configured', ['', None])
+def test_hostname_auto_detected_by_default(app_config, monkeypatch, configured) -> None:
+    """Without main.hostname (empty or null), the hostname is the detected FQDN"""
+    edit_yaml(app_config.config_file, lambda content: content['main'].update(hostname=configured))
+    monkeypatch.setattr(System, 'get_fqdn', lambda self: 'detected.example.com')
+
+    app_config.check_conf()
+
+    assert app_config.get_hostname() == 'detected.example.com'
+
+
+def test_set_hostname_overrides_detection(app_config, monkeypatch) -> None:
+    """main.hostname replaces the detected FQDN, 'None' restores the detection"""
+    monkeypatch.setattr(System, 'get_fqdn', lambda self: 'detected.example.com')
+
+    app_config.set_hostname('app.prod.local')
+    assert app_config.get_hostname() == 'app.prod.local'
+    assert read_yaml(app_config.config_file)['main']['hostname'] == 'app.prod.local'
+
+    app_config.set_hostname('None')
+    assert app_config.get_hostname() == 'detected.example.com'
+    assert read_yaml(app_config.config_file)['main']['hostname'] == ''
+
+
+@pytest.mark.parametrize('hostname', ['app', 'app.prod.local', 'app-1.prod_2.local', 'a' * 63 + '.local'])
+def test_valid_hostnames(app_config, hostname) -> None:
+    """Hostnames and FQDNs are accepted"""
+    assert app_config.is_valid_hostname(hostname)
+
+
+@pytest.mark.parametrize('hostname', ['app/../x', 'app prod', '-app', 'app-', 'app..local', '.app', 'app.', 'a' * 64,
+                                      ('a' * 63 + '.') * 4 + 'local', 123])
+def test_set_hostname_rejects_invalid_values(app_config, hostname) -> None:
+    """An invalid hostname is refused and the configuration is left unchanged"""
+    with pytest.raises(LinupdateException):
+        app_config.set_hostname(hostname)
+
+    assert read_yaml(app_config.config_file)['main']['hostname'] == ''
+
+
+def test_check_conf_rejects_invalid_hostname(app_config) -> None:
+    """An invalid main.hostname in the configuration file is reported"""
+    edit_yaml(app_config.config_file, lambda content: content['main'].update(hostname='app/prod'))
+
+    with pytest.raises(LinupdateException, match='main.hostname'):
         app_config.check_conf()

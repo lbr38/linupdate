@@ -4,7 +4,6 @@
 """linupdate command line entry point: parse arguments and run package updates."""
 
 # Import libraries
-import socket
 import signal
 import traceback
 import sys
@@ -31,6 +30,7 @@ def main() -> None:
     exit_code = 0
     send_mail = True
     reboot = False
+    logfile = ''
 
     try:
         # Handle Ctrl+C (KeyboardInterrupt)
@@ -41,18 +41,18 @@ def main() -> None:
             print(Fore.YELLOW + 'Must be executed as root' + Style.RESET_ALL)
             sys.exit(1)
 
-        # Define logfile
-        logfile = '/var/log/linupdate/' + datetime.now().strftime('%Y-%m-%d') + '_' + datetime.now().strftime('%Hh%Mm%Ss') + '_linupdate_' + socket.getfqdn() + '.log'
-
         # Instanciate classes
         my_exit       = Exit()
         my_app        = App()
-        Config()                # instanciate to generate and check config
+        my_config     = Config()  # instanciate to generate and check config
         my_args       = Args()
         my_system     = System()
         my_module     = Module()
         my_package    = Package()
         my_service    = Service()
+
+        # Define logfile
+        logfile = '/var/log/linupdate/' + datetime.now().strftime('%Y-%m-%d') + '_' + datetime.now().strftime('%Hh%Mm%Ss') + '_linupdate_' + my_config.get_hostname() + '.log'
 
         # Use logging context manager to redirect stdout and stderr to log file
         with StreamToLogger(logfile):

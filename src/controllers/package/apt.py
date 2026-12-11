@@ -7,10 +7,12 @@ import subprocess
 import glob
 import os
 import re
+import shlex
 import sys
 import time
 import fcntl
 from pathlib import Path
+from typing import Optional
 import apt
 from colorama import Fore, Style
 
@@ -182,7 +184,10 @@ class Apt:
 
 
     def get_installed_packages(self) -> list:
-        """Return list of installed apt packages, sorted by name"""
+        """Return list of installed apt packages, sorted by name
+
+        Each package gives its name and version (unchanged since linupdate 3.17), then the details of get_version_details()
+        """
         packages_list = []
 
         try:
@@ -191,10 +196,12 @@ class Apt:
             try:
                 for pkg in aptcache:
                     if pkg.installed:
-                        packages_list.append({
+                        package = {
                             'name': pkg.name,
                             'version': pkg.installed.version,
-                        })
+                        }
+                        package.update(self.get_version_details(pkg.installed))
+                        packages_list.append(package)
             finally:
                 aptcache.close()
 
@@ -205,6 +212,24 @@ class Apt:
         packages_list.sort(key=lambda x: x['name'])
 
         return packages_list
+
+
+    @staticmethod
+    def get_version_details(version) -> dict:
+        """Return the architecture, source package (name and version) and maintainer of a package version (apt.package.Version)
+
+        A vulnerability scanner identifies Debian and Ubuntu packages by their source package, and the maintainer tells
+        official packages from third-party ones. Not blocking: if they cannot be read, the package is sent without them
+        """
+        try:
+            return {
+                'arch': version.architecture,
+                'source_name': version.source_name,
+                'source_version': version.source_version,
+                'maintainer': version.record.get('Maintainer', ''),
+            }
+        except Exception:
+            return {}
 
 
     def get_available_packages(self, dist_upgrade: bool = False) -> list:
@@ -505,7 +530,7 @@ class Apt:
                 # Define the command to update the package
                 # DPkg::Lock::Timeout makes apt-get wait for the dpkg lock instead of failing at once when another process
                 # (e.g. packagekitd) grabs it between two package updates (apt >= 1.9.11, ignored by older versions)
-                cmd = 'DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install ' + pkg['name'] + '=' + pkg['target_version'] +  ' -y'
+                cmd = 'DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install ' + shlex.quote(pkg['name'] + '=' + pkg['target_version']) + ' -y'
                 cmd += ' -o DPkg::Lock::Timeout=120'
 
                 # If --keep-oldconf is True, then keep the old configuration files
@@ -577,36 +602,33 @@ class Apt:
                     print(Fore.GREEN + '✔ ' + Style.RESET_ALL + pkg['name'] + ' updated successfully.')
 
 
-    def get_history(self, order) -> list:
-        """Return apt history log files sorted by modification time"""
-        try:
-            files = sorted(glob.glob('/var/log/apt/history.log*'), key=os.path.getmtime)
+    def get_history(self) -> list:
+        """Return the apt history log files, the newest first
 
-            # If order is newest, then sort by date in ascending order
-            if order == 'newest':
-                files.reverse()
+        Sorted by modification time: apt writes its entries in history.log, the rotated files are older
+        """
+        try:
+            files = sorted(glob.glob('/var/log/apt/history.log*'), key=os.path.getmtime, reverse=True)
         except Exception as e:
             raise LinupdateException('could not get apt history log files: ' + str(e)) from e
-
-        del order
 
         return files
 
 
-    def parse_history(self, history_files: list, entries_limit: int) -> list:
-        """Parse all apt history log files and return a list of events (JSON)"""
-        # Initialize a limit counter which will be incremented until it reaches the entries_limit
-        limit_counter = 0
+    def parse_history(self, history_files: list, latest_event: Optional[dict] = None) -> list:
+        """Parse the apt history log files, given the newest first, and return their events (JSON), the oldest first
 
+        latest_event: start date and time ({'date': ..., 'time': ...}) of the last event received by the reposerver, the
+        parsing stops at its history entry: the reposerver has received it and the older ones
+        """
         # Initialize a list of events
         events = []
 
+        # True once the history entry of latest_event is reached
+        latest_event_reached = False
+
         # Parse each apt history files
         for history_file in history_files:
-            # Quit if the limit of entries to send has been reached
-            if limit_counter >= entries_limit:
-                break
-
             # If file is empty (e.g. file has been rotated), ignore it
             if os.stat(history_file).st_size == 0:
                 continue
@@ -625,8 +647,9 @@ class Apt:
             if result.returncode != 0:
                 raise LinupdateException('no result matching the pattern "Start-Date" in file ' + history_file)
 
-            # Split the result into a list
+            # Split the result into a list, the newest entry first (apt appends its entries to the file)
             start_dates = result.stdout.strip().split('\n')
+            start_dates.reverse()
 
             for start_date in start_dates:
                 # Reset all variables for each event
@@ -642,10 +665,6 @@ class Apt:
                 purged_packages_json = ''
                 downgraded_packages_json = ''
                 reinstalled_packages_json = ''
-
-                # Quit if the limit of entries to send has been reached
-                if limit_counter >= entries_limit:
-                    break
 
                 # Retrieve the event block : from the start date (START_DATE) to the next empty line
                 # If the file is compressed, we must use zcat to read it
@@ -688,6 +707,11 @@ class Apt:
                 time_start = re.search(r'^Start-Date: (.+)', event).group(1).split()[1].strip()
                 date_end = re.search(r'End-Date: (.+)', event).group(1).split()[0].strip()
                 time_end = re.search(r'End-Date: (.+)', event).group(1).split()[1].strip()
+
+                # History entry of the last event received by the reposerver: it has received the older ones too
+                if latest_event is not None and date_start == latest_event['date'] and time_start == latest_event['time']:
+                    latest_event_reached = True
+                    break
 
                 # Retrieve the event command, ignore event if no command found
                 if not re.search(r'Commandline: (.+)', event):
@@ -758,8 +782,6 @@ class Apt:
                 # Add the event to the list of events
                 events.append(event)
 
-                limit_counter += 1
-
                 del installed_packages, upgraded_packages, removed_packages, purged_packages
                 del downgraded_packages, reinstalled_packages, installed_packages_json
                 del upgraded_packages_json, removed_packages_json, purged_packages_json
@@ -769,7 +791,14 @@ class Apt:
 
             del history_file, result, start_dates
 
+            if latest_event_reached:
+                break
+
         del history_files
+
+        # Oldest first: the reposerver stores the events in the order received, its last received event then tells
+        # from which history entry the next sending starts
+        events.reverse()
 
         return events
 

@@ -1,6 +1,6 @@
 # coding: utf-8
 
-"""HTTP requests to the reposerver API."""
+"""HTTP requests to the reposerver API (v3)."""
 
 # Import libraries
 import json
@@ -10,11 +10,22 @@ import urllib3
 from colorama import Fore, Style
 
 # Import classes
-from src.controllers.app.utils import Utils
 from src.controllers.linupdate_exception import LinupdateException
 
+# Path of the reposerver API, to append to the reposerver URL
+API_PATH = '/api/v3'
+
+# Older reposervers do not provide the API v3: their response to its routes is the web interface or a 404 error
+API_REQUIREMENT = 'the reposerver must be Repomanager 6.3.0 or later (API v3)'
+
+class HttpRequestError(LinupdateException):
+    """HTTP error response, with its status code (e.g. 404 for a route that an older reposerver does not provide)"""
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 class HttpRequest:
-    """Send HTTP requests and parse the JSON responses."""
+    """Send HTTP requests to the reposerver API and parse its JSON responses."""
     def __init__(self, verify_ssl: bool = True) -> None:
         self.quiet = False
         self.verify_ssl = verify_ssl
@@ -24,23 +35,17 @@ class HttpRequest:
             urllib3.disable_warnings()
 
     def get(self, url: str, auth_id: str, token: str, connection_timeout: int = 5, read_timeout: int = 3) -> Any:
-        """GET request"""
-        # If an Id and a token are provided, add them to the URL
-        if auth_id != "" and token != "":
-            response = requests.get(url,
-                                    headers = {'Authorization': 'Host ' + auth_id + ':' + token},
-                                    timeout = (connection_timeout, read_timeout),
-                                    verify = self.verify_ssl)
-        else:
-            response = requests.get(url, timeout = (connection_timeout, read_timeout), verify = self.verify_ssl)
+        """GET request to the API with Id and token, return the data of the response"""
+        response = requests.get(url,
+                                headers = self.host_headers(auth_id, token),
+                                timeout = (connection_timeout, read_timeout),
+                                verify = self.verify_ssl)
 
-        # Parse response and return results if 200
         return self.request_parse_result(response)
 
 
     def post_token(self, url: str, api_key: str, data, connection_timeout: int = 5, read_timeout: int = 3) -> Any:
-        """POST request with API key"""
-        # Send POST request to URL with API key
+        """POST request to the API with API key, return the data of the response"""
         response = requests.post(url,
                                  data = json.dumps(data),
                                  headers = {'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json'},
@@ -49,37 +54,44 @@ class HttpRequest:
 
         del data, api_key, url
 
-        # Parse response and return results if 200
         return self.request_parse_result(response)
 
+
     def put(self, url: str, auth_id: str, token: str, data, connection_timeout: int = 5, read_timeout: int = 3) -> Any:
-        """PUT request with Id and token"""
-        # Send PUT request to URL with Id and token
+        """PUT request to the API with Id and token, return the data of the response"""
+        headers = self.host_headers(auth_id, token)
+        headers['Content-Type'] = 'application/json'
 
         response = requests.put(url,
                                 data = json.dumps(data),
-                                headers = {'Authorization': 'Host ' + auth_id + ':' + token},
+                                headers = headers,
                                 timeout = (connection_timeout, read_timeout),
                                 verify = self.verify_ssl)
 
-        del data, auth_id, token, url
+        del data, auth_id, token, url, headers
 
-        # Parse response and return results if 200
         return self.request_parse_result(response)
 
 
     def delete(self, url: str, auth_id: str, token: str, connection_timeout: int = 5, read_timeout: int = 3) -> Any:
-        """DELETE request with Id and token"""
-        # Send DELETE request to URL with Id and token
+        """DELETE request to the API with Id and token, return the data of the response"""
         response = requests.delete(url,
-                                   headers = {'Authorization': 'Host ' + auth_id + ':' + token},
+                                   headers = self.host_headers(auth_id, token),
                                    timeout = (connection_timeout, read_timeout),
                                    verify = self.verify_ssl)
 
         del auth_id, token, url
 
-        # Parse response and return results if 200
         return self.request_parse_result(response)
+
+
+    def get_text(self, url: str, connection_timeout: int = 5, read_timeout: int = 3) -> str:
+        """GET request outside of the API (e.g. public IP service), return the content of the response"""
+        response = requests.get(url, timeout = (connection_timeout, read_timeout), verify = self.verify_ssl)
+
+        self.raise_for_status(response)
+
+        return response.text
 
 
     def download(self, url: str, path: str, connection_timeout: int = 5, read_timeout: int = 3) -> None:
@@ -87,8 +99,7 @@ class HttpRequest:
         # Send GET request to URL
         response = requests.get(url, timeout = (connection_timeout, read_timeout), verify = self.verify_ssl)
 
-        # Parse response and return results if 200
-        self.request_parse_result(response)
+        self.raise_for_status(response)
 
         # Write content to file
         with open(path, 'wb') as file:
@@ -97,32 +108,51 @@ class HttpRequest:
         del path, url, response
 
 
-    def request_parse_result(self, response) -> Any:
-        """Parse request result"""
-        my_utils = Utils()
+    @staticmethod
+    def host_headers(auth_id: str, token: str) -> dict:
+        """Return the headers authenticating the host with its Id and token"""
+        return {'Authorization': 'Host ' + auth_id + ':' + token}
 
-        # Check is response is OK (200)
+
+    @staticmethod
+    def raise_for_status(response) -> None:
+        """Raise an exception if the response is an HTTP error"""
         try:
             response.raise_for_status()
-
-            # Print response message if not quiet
-            if not self.quiet:
-                # If response is a JSON with a 'message' key, then print it
-                if my_utils.is_json(response.text) and 'message' in response.json():
-                    for message in response.json()['message']:
-                        print('  ' + Fore.GREEN + '✔' + Style.RESET_ALL + ' ' + message)
-
-            # If response is a JSON with a 'results' key, return it
-            if my_utils.is_json(response.text) and 'results' in response.json():
-                return response.json()['results']
-
-            # Else return response
-            return response
         except requests.exceptions.HTTPError as e:
-            # If response is a JSON with a 'message_error' key, return it
-            if my_utils.is_json(response.text) and 'message_error' in response.json():
-                for message in response.json()['message_error']:
-                    print('  ' + Fore.YELLOW + '✕' + Style.RESET_ALL + ' ' + message)
-                    raise LinupdateException() from e
-            else:
-                raise LinupdateException('HTTP request error: ' + str(e)) from e
+            raise HttpRequestError('HTTP request error: ' + str(e), response.status_code) from e
+
+
+    def request_parse_result(self, response) -> Any:
+        """Parse a response of the API and return its data
+
+        Success: {"data": ..., "meta": {"message": ...}}, the message is printed if not quiet
+        Error: Problem Details object (RFC 9457), its detail is the error message
+        """
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+
+        # URL requested, before redirections (e.g. an older reposerver redirects to its login page)
+        url = response.history[0].url if response.history else response.url
+
+        if not response.ok:
+            if isinstance(body, dict) and isinstance(body.get('detail'), str) and body['detail'].strip() != '':
+                raise HttpRequestError(body['detail'].strip(), response.status_code)
+
+            # No route matching (reverse proxy or older reposerver)
+            if response.status_code in (404, 405):
+                raise HttpRequestError('HTTP request error: ' + str(response.status_code) + ' for url ' + url + ', ' + API_REQUIREMENT, response.status_code)
+
+            self.raise_for_status(response)
+
+        if not isinstance(body, dict) or 'data' not in body:
+            raise LinupdateException('unexpected response from ' + url + ', ' + API_REQUIREMENT)
+
+        # Print response message if not quiet
+        meta = body.get('meta')
+        if not self.quiet and isinstance(meta, dict) and isinstance(meta.get('message'), str) and meta['message'] != '':
+            print('  ' + Fore.GREEN + '✔' + Style.RESET_ALL + ' ' + meta['message'])
+
+        return body['data']

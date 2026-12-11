@@ -4,7 +4,6 @@
 
 # Import libraries
 import smtplib
-import socket
 from email.message import EmailMessage
 from email.headerregistry import Address
 from colorama import Fore, Style
@@ -56,7 +55,7 @@ class Mail():
             msg['Subject'] = subject
             # debug only
             # msg['From'] = Address('Linupdate', 'noreply', 'example.com')
-            msg['From'] = Address('Linupdate', 'noreply', socket.getfqdn())
+            msg['From'] = Address('Linupdate', 'noreply', config_controller.get_hostname())
             msg['To'] = ','.join(recipient)
 
             # Retrieve HTML mail template

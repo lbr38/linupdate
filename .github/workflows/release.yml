@@ -36,6 +36,8 @@ jobs:
           cp ${GITHUB_WORKSPACE}/linupdate.py /tmp/linupdate-build/opt/linupdate/linupdate.py
           cp ${GITHUB_WORKSPACE}/service.py /tmp/linupdate-build/opt/linupdate/service.py
           cp ${GITHUB_WORKSPACE}/version /tmp/linupdate-build/opt/linupdate/version
+          mkdir -p /tmp/linupdate-build/usr/share/bash-completion/completions
+          cp ${GITHUB_WORKSPACE}/templates/linupdate.bash-completion /tmp/linupdate-build/usr/share/bash-completion/completions/linupdate
 
       - name: Copy control file
         run: |
@@ -213,25 +215,25 @@ jobs:
       # Upload package to repository
       - name: Upload packages to repositories
         run: | 
-          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "files=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/67/upload
-          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "files=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/66/upload
-          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "files=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/68/upload
-          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "files=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/73/upload
-          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "files=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/925/upload
-          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "files=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/937/upload
-          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "files=@$HOME/assets/linupdate-${{ env.VERSION }}.noarch.rpm" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/475/upload
-          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "files=@$HOME/assets/linupdate-${{ env.VERSION }}.noarch.rpm" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/476/upload
-          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "files=@$HOME/assets/linupdate-${{ env.VERSION }}.noarch.rpm" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/541/upload
+          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "packages[]=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/42/snapshots/67/packages
+          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "packages[]=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/41/snapshots/66/packages
+          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "packages[]=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/43/snapshots/68/packages
+          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "packages[]=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/47/snapshots/73/packages
+          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "packages[]=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/87/snapshots/925/packages
+          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "packages[]=@$HOME/assets/linupdate_${{ env.VERSION }}_all.deb" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/88/snapshots/937/packages
+          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "packages[]=@$HOME/assets/linupdate-${{ env.VERSION }}.noarch.rpm" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/76/snapshots/475/packages
+          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "packages[]=@$HOME/assets/linupdate-${{ env.VERSION }}.noarch.rpm" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/77/snapshots/476/packages
+          curl --fail-with-body -L --post301 -s -q -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -F "packages[]=@$HOME/assets/linupdate-${{ env.VERSION }}.noarch.rpm" ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/79/snapshots/541/packages
 
       # Rebuild repositories metadata
       - name: Rebuild repositories
         run: |
-          curl --fail-with-body -X PUT -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -d '{"gpgSign":"true"}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/67/rebuild
-          curl --fail-with-body -X PUT -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -d '{"gpgSign":"true"}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/66/rebuild
-          curl --fail-with-body -X PUT -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -d '{"gpgSign":"true"}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/68/rebuild
-          curl --fail-with-body -X PUT -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -d '{"gpgSign":"true"}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/73/rebuild
-          curl --fail-with-body -X PUT -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -d '{"gpgSign":"true"}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/925/rebuild
-          curl --fail-with-body -X PUT -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -d '{"gpgSign":"true"}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/937/rebuild
-          curl --fail-with-body -X PUT -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -d '{"gpgSign":"true"}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/475/rebuild
-          curl --fail-with-body -X PUT -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -d '{"gpgSign":"true"}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/476/rebuild
-          curl --fail-with-body -X PUT -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -d '{"gpgSign":"true"}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v2/snapshot/541/rebuild
+          curl --fail-with-body -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -H "Content-Type: application/json" -d '{"gpg_sign": true}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/42/snapshots/67/rebuild
+          curl --fail-with-body -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -H "Content-Type: application/json" -d '{"gpg_sign": true}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/41/snapshots/66/rebuild
+          curl --fail-with-body -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -H "Content-Type: application/json" -d '{"gpg_sign": true}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/43/snapshots/68/rebuild
+          curl --fail-with-body -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -H "Content-Type: application/json" -d '{"gpg_sign": true}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/47/snapshots/73/rebuild
+          curl --fail-with-body -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -H "Content-Type: application/json" -d '{"gpg_sign": true}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/87/snapshots/925/rebuild
+          curl --fail-with-body -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -H "Content-Type: application/json" -d '{"gpg_sign": true}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/88/snapshots/937/rebuild
+          curl --fail-with-body -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -H "Content-Type: application/json" -d '{"gpg_sign": true}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/76/snapshots/475/rebuild
+          curl --fail-with-body -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -H "Content-Type: application/json" -d '{"gpg_sign": true}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/77/snapshots/476/rebuild
+          curl --fail-with-body -X POST -H "Authorization: Bearer ${{ secrets.REPOSITORY_UPLOAD_TOKEN }}" -H "Content-Type: application/json" -d '{"gpg_sign": true}' ${{ secrets.REPOSITORY_UPLOAD_URL }}/api/v3/repositories/local/79/snapshots/541/rebuild

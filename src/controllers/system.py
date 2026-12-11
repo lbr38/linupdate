@@ -52,6 +52,18 @@ class System:
         return distro.version()
 
 
+    def get_os_release(self) -> dict:
+        """Return the fields of /etc/os-release identifying the distribution and its release, only those set
+
+        e.g. {'id': 'linuxmint', 'id_like': 'ubuntu debian', 'version_id': '22', 'version_codename': 'wilma', 'ubuntu_codename': 'noble'}
+        The reposerver uses them to match the packages with the vulnerability databases of the distribution (or of its parent)
+        """
+        fields = ['id', 'id_like', 'version_id', 'version_codename', 'ubuntu_codename', 'debian_codename']
+        os_release = distro.os_release_info()
+
+        return {field: os_release[field] for field in fields if os_release.get(field)}
+
+
     def get_kernel(self) -> str:
         """Return the kernel version"""
         return platform.release()
@@ -175,6 +187,27 @@ class System:
                 return info['ipv4'], iface
 
         return None, None
+
+
+    def get_fqdn(self) -> str:
+        """Return the FQDN of the host, without DNS reverse lookup when possible"""
+        hostname = socket.gethostname()
+
+        # The hostname is already a FQDN (configured as such on the host)
+        if '.' in hostname:
+            return hostname
+
+        # Canonical name of the hostname, found by forward resolution only (/etc/hosts, then DNS with the search domains):
+        # socket.getfqdn() returns the name of a DNS reverse lookup of the host IP, wrong if the PTR record is wrong
+        try:
+            for result in socket.getaddrinfo(hostname, None, 0, 0, 0, socket.AI_CANONNAME):
+                if '.' in result[3]:
+                    return result[3]
+        except (OSError, UnicodeError):
+            pass
+
+        # Fallback: name found by DNS reverse lookup of the host IP, or the hostname itself
+        return socket.getfqdn(hostname)
 
 
     def reboot_required(self) -> bool:

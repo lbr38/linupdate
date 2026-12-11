@@ -102,9 +102,17 @@ def test_several_always_patterns() -> None:
     ('1.22.1-9', '2.0.0-1', False),         # major update
     ('1:9.18.24-1', '1:9.18.28-1', True),   # same epoch and major
     ('1:9.18.24-1', '1:10.0.1-1', False),   # major update with epoch
+    ('5-1', '5-2', True),                   # revision only, upstream version without dot
+    ('2:101+0~20261021.78+debian12~1', '2:101+0~20261105.80+debian12~1', True),    # same major, upstream version without dot
+    ('2:101+0~20261021.78+debian12~1.gbp53f25f', '2:108~exp1+debsuryorg12.1+1', False),   # major update, no revision
+    ('1.24.0-1', '1:1.24.1-1', False),      # epoch added
+    ('1:2.4.62-1', '2:2.4.62-1', False),    # epoch changed
+    ('1:1.22.1-1.el9.x86_64', '1:1.24.0-9.el9.x86_64', True),     # rpm minor update
+    ('3.0.7-27.el9.x86_64', '3.2.2-6.el9.x86_64', True),          # rpm minor update, release without dot
+    ('7.4.33-1.el8.x86_64', '8.2.12-1.el8.x86_64', False),        # rpm major update
 ])
 def test_major_update_exclusion(current, target, install) -> None:
-    """'on_major_update' patterns only exclude updates where the first version digit changes"""
+    """'on_major_update' patterns only exclude updates where the epoch or the first number of the upstream version changes"""
     result, excluded = run_exclude([pkg('nginx', current, target)], on_major_update=['nginx'])
 
     assert result['nginx']['install'] is install
