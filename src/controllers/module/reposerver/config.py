@@ -5,8 +5,8 @@
 # Import libraries
 import ipaddress
 import shutil
-import socket
 from pathlib import Path
+from urllib.parse import quote
 import yaml
 from colorama import Fore, Style
 
@@ -14,7 +14,7 @@ from colorama import Fore, Style
 from src.controllers.system import System
 from src.controllers.app.config import Config as appConfig
 from src.controllers.package.package import Package
-from src.controllers.http_request import HttpRequest
+from src.controllers.http_request import HttpRequest, API_PATH
 from src.controllers.yaml import Yaml
 from src.controllers.linupdate_exception import LinupdateException
 
@@ -274,11 +274,11 @@ class Config:
         # Register to server using API key and IP (POST)
         data = {
             'ip': ip,
-            'hostname': socket.getfqdn()
+            'hostname': self.app_config_controller.get_hostname()
         }
 
         try:
-            results = self.http_request_controller.post_token(url + '/api/v2/host/registering', api_key, data)
+            results = self.http_request_controller.post_token(url + API_PATH + '/hosts', api_key, data)
         except Exception as e:
             if e is not None and str(e) != '':
                 raise LinupdateException('Registering failed: ' + str(e)) from e
@@ -314,8 +314,11 @@ class Config:
 
         try:
             # Unregister from server using Id and token (DELETE)
-            self.http_request_controller.delete(url + '/api/v2/host/registering', auth_id, token)
+            self.http_request_controller.delete(url + API_PATH + '/hosts/me', auth_id, token)
         except Exception as e:
+            if str(e) != '':
+                raise LinupdateException('Unregistering failed: ' + str(e)) from e
+
             raise LinupdateException('Unregistering failed') from e
 
         # Forget the credentials, they are not valid anymore
@@ -470,45 +473,28 @@ class Config:
             raise LinupdateException('no auth Id or token found in configuration')
 
         # Retrieve configuration from reposerver
-        results = self.http_request_controller.get(url + '/api/v2/profile/' + profile + '/', auth_id, token, 2)
+        results = self.http_request_controller.get(url + API_PATH + '/profiles/' + quote(profile, safe=''), auth_id, token, 2)
 
-        # Parse results
+        if not isinstance(results, dict):
+            raise LinupdateException('unexpected profile configuration received from ' + url)
 
-        # Packages to exclude no matter the version
-        if 'Package_exclude' in results[0] and results[0]['Package_exclude'] is not None:
-            # First, clear the exclude list
-            self.app_config_controller.set_exclusion('None')
+        # Packages to exclude (no matter the version, on major version) and services to reload or restart after an update:
+        # each value set on the reposerver replaces the current one, first cleared (empty value = none)
+        setters = {
+            'package_exclude': self.app_config_controller.set_exclusion,
+            'package_exclude_major': self.app_config_controller.set_major_exclusion,
+            'service_reload': self.app_config_controller.set_service_to_reload,
+            'service_restart': self.app_config_controller.set_service_to_restart
+        }
 
-            # Then, set the new exclude list
-            if results[0]['Package_exclude'] != '':
-                self.app_config_controller.set_exclusion(results[0]['Package_exclude'])
+        for key, setter in setters.items():
+            if results.get(key) is None:
+                continue
 
-        # Packages to exclude on major version
-        if 'Package_exclude_major' in results[0] and results[0]['Package_exclude_major'] is not None:
-            # First, clear the exclude major list
-            self.app_config_controller.set_major_exclusion('None')
+            setter('None')
 
-            # Then, set the new exclude major list
-            if results[0]['Package_exclude_major'] != '':
-                self.app_config_controller.set_major_exclusion(results[0]['Package_exclude_major'])
-
-        # Service to reload after an update
-        if 'Service_reload' in results[0] and results[0]['Service_reload'] is not None:
-            # First clear the services to reload
-            self.app_config_controller.set_service_to_reload('None')
-
-            # Then set the new services to reload
-            if results[0]['Service_reload'] != '':
-                self.app_config_controller.set_service_to_reload(results[0]['Service_reload'])
-
-        # Service to restart after an update
-        if 'Service_restart' in results[0] and results[0]['Service_restart'] is not None:
-            # First clear the services to restart
-            self.app_config_controller.set_service_to_restart('None')
-
-            # Then set the new services to restart
-            if results[0]['Service_restart'] != '':
-                self.app_config_controller.set_service_to_restart(results[0]['Service_restart'])
+            if results[key] != '':
+                setter(results[key])
 
         print('[' + Fore.GREEN + ' OK ' + Style.RESET_ALL + ']')
 
@@ -547,11 +533,12 @@ class Config:
             raise LinupdateException('no auth Id or token found in configuration')
 
         # Retrieve configuration from reposerver
-        results = self.http_request_controller.get(url + '/api/v2/profile/' + profile + '/repos?new-format', auth_id, token, 2)
+        repos_url = url + API_PATH + '/profiles/' + quote(profile, safe='') + '/repositories'
+        results = self.http_request_controller.get(repos_url, auth_id, token, 2)
 
         # Check if 'repos' key is present in results
-        if 'repos' not in results:
-            raise LinupdateException('repos key not found in results from ' + url + '/api/v2/profile/' + profile + '/repos')
+        if not isinstance(results, dict) or 'repos' not in results:
+            raise LinupdateException('repos key not found in results from ' + repos_url)
 
         # Remove current repositories files if enabled
         if configuration['client']['get_repos_from_reposerver']['remove_existing_repos']:
@@ -587,7 +574,7 @@ class Config:
         if self.system_controller.get_os_family() == 'Debian':
             # Check if 'reposerver' key is present in results
             if 'reposerver' not in results:
-                raise LinupdateException('reposerver key not found in results from ' + url + '/api/v2/profile/' + profile + '/repos')
+                raise LinupdateException('reposerver key not found in results from ' + repos_url)
 
             # Get GPG key URL from results
             gpgkey_url = results['reposerver']['gpgkey_url']
@@ -796,7 +783,7 @@ class Config:
         try:
             # Use another HttpRequest instance with SSL verification enabled to retrieve the public IP, even if the user has disabled SSL verification for the reposerver client
             http_request_controller = HttpRequest(True)
-            ip = http_request_controller.get('https://api.ipify.org', '', '', 2).text.strip()
+            ip = http_request_controller.get_text('https://api.ipify.org', 2).strip()
             del http_request_controller
         except Exception as e:
             raise LinupdateException('failed to retrieve public IP from https://api.ipify.org (resource might be temporarily unavailable): ' + str(e)) from e

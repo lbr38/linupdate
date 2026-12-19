@@ -10,6 +10,7 @@ import re
 import shlex
 import configparser
 from pathlib import Path
+from typing import Optional
 from dateutil import parser as dateutil_parser
 from colorama import Fore, Style
 
@@ -27,6 +28,9 @@ class Dnf:
 
         # Packages excluded by linupdate, passed to dnf with --exclude (dnf.conf, owned by the administrator, is never modified)
         self.excluded_packages = []
+
+        # Tags of the rpm database read for each installed package (see 'rpm --querytags')
+        self.rpm_inventory_tags = ['NAME', 'EPOCH', 'VERSION', 'RELEASE', 'ARCH', 'SOURCERPM', 'VENDOR', 'MODULARITYLABEL']
 
         # Set by update()
         self.summary = None
@@ -72,9 +76,9 @@ class Dnf:
         """Return the current version of a package"""
         # Get the current version of the package
         # Use rpm instead of dnf because dnf returns exit code 0 even when the package is not installed
-        # e.g. rpm -q --qf="%{version}-%{release}.%{arch}" wget
+        # e.g. rpm -q --qf="%{epoch}:%{version}-%{release}.%{arch}" wget
         result = subprocess.run(
-            ['/usr/bin/rpm -q --qf="%{version}-%{release}.%{arch}" ' + package],
+            ['/usr/bin/rpm -q --qf="%{epoch}:%{version}-%{release}.%{arch}" ' + shlex.quote(package)],
             stdout = subprocess.PIPE, # subprocess.PIPE & subprocess.PIPE are alias of 'capture_output = True'
             stderr = subprocess.PIPE,
             universal_newlines = True, # Alias of 'text = True'
@@ -86,7 +90,7 @@ class Dnf:
         if result.returncode != 0:
             raise LinupdateException('could not retrieve current version of package ' + package + ': ' + result.stderr)
 
-        return result.stdout.strip()
+        return self.strip_empty_epoch(result.stdout.strip())
 
 
     def get_source_repository(self, package, version) -> str:
@@ -95,7 +99,7 @@ class Dnf:
 
         try:
             result = subprocess.run(
-                [self.dnf_command + ' repoquery --upgrades --latest-limit 1 -q --qf="%{repoid}" ' + package + '-' + version],
+                [self.dnf_command + ' repoquery --upgrades --latest-limit 1 -q --qf="%{repoid}" ' + shlex.quote(package + '-' + version)],
                 stdout = subprocess.PIPE, # subprocess.PIPE & subprocess.PIPE are alias of 'capture_output = True'
                 stderr = subprocess.PIPE,
                 universal_newlines = True, # Alias of 'text = True'
@@ -119,9 +123,9 @@ class Dnf:
     def get_available_version(self, package) -> str:
         """Return the available version of a package"""
         # Get the available version of the package
-        # e.g. dnf repoquery --upgrades --latest-limit 1 --qf="%{version}-%{release}.%{arch}" wget
+        # e.g. dnf repoquery --upgrades --latest-limit 1 --qf="%{epoch}:%{version}-%{release}.%{arch}" wget
         result = subprocess.run(
-            [self.dnf_command + ' repoquery --upgrades --latest-limit 1 --qf="%{version}-%{release}.%{arch}" ' + package],
+            [self.dnf_command + ' repoquery --upgrades --latest-limit 1 --qf="%{epoch}:%{version}-%{release}.%{arch}" ' + shlex.quote(package)],
             stdout = subprocess.PIPE, # subprocess.PIPE & subprocess.PIPE are alias of 'capture_output = True'
             stderr = subprocess.PIPE,
             universal_newlines = True, # Alias of 'text = True'
@@ -133,61 +137,107 @@ class Dnf:
         if result.returncode != 0:
             raise LinupdateException('could not retrieve available version of package ' + package + ': ' + result.stderr)
 
-        return result.stdout.strip()
+        return self.strip_empty_epoch(result.stdout.strip())
 
 
     def get_installed_packages(self) -> list:
-        """Return list of installed apt packages, sorted by name"""
+        """Return list of installed rpm packages, sorted by name
+
+        Each package gives its name and version ('[epoch:]version-release.arch', epoch omitted when 0, unchanged since
+        linupdate 3.17), then its architecture, its source package name and version ('[epoch:]version-release', the epoch
+        being the binary package's one), its vendor and its modularity label: a vulnerability scanner identifies Red Hat
+        packages by their name, architecture and module, and the vendor tells official packages from third-party ones
+        """
         packages_list = []
 
-        # Get list of installed packages
-        # e.g. dnf repoquery -q -a --qf="%{name} %{version}-%{release}.%{arch} %{repoid}" --upgrades
-        result = subprocess.run(
-            [self.dnf_command + ' repoquery --installed --qf="%{name} %{epoch}:%{version}-%{release}.%{arch}"'],
-            stdout = subprocess.PIPE, # subprocess.PIPE & subprocess.PIPE are alias of 'capture_output = True'
-            stderr = subprocess.PIPE,
-            universal_newlines = True, # Alias of 'text = True'
-            shell = True,
-            check = False
-        )
-
-        # Quit if an error occurred
-        if result.returncode != 0:
-            raise LinupdateException('could not get installed packages: ' + result.stderr)
-
         try:
-            # Split all lines and parse them
-            for line in result.stdout.split('\n'):
-                if line == '':
+            for package in self.query_rpm_database(self.rpm_inventory_tags):
+                # Skip the GPG keys imported in the rpm database, they are not packages (dnf does not list them)
+                if package['NAME'] == 'gpg-pubkey':
                     continue
 
-                # Split package name and version
-                # e.g: zlib-devel 0:1.2.11-41.el9.x86_64
-                package = line.split()
-
-                name = package[0]
-                version = package[1]
-
-                # Remove epoch if it is equal to 0
-                if version.startswith('0:'):
-                    version = version[2:]
+                epoch = package['EPOCH'] + ':' if package['EPOCH'] not in ('', '0') else ''
+                source_name, source_version = self.split_package_string(re.sub(r'\.(no)?src\.rpm$', '', package['SOURCERPM']))
 
                 packages_list.append({
-                    'name': name,
-                    'version': version
+                    'name': package['NAME'],
+                    'version': epoch + package['VERSION'] + '-' + package['RELEASE'] + '.' + package['ARCH'],
+                    'arch': package['ARCH'],
+                    'source_name': source_name,
+                    'source_version': epoch + source_version if source_version != '' else '',
+                    'vendor': package['VENDOR'],
+                    'modularity_label': package['MODULARITYLABEL']
                 })
 
-                del package, name, version
-
-            # Sort the list by package name
+            # Sort the list by package name
             packages_list.sort(key=lambda x: x['name'])
 
         except Exception as e:
             raise LinupdateException('could not get installed packages: ' + str(e)) from e
 
-        del result
-
         return packages_list
+
+
+    def query_rpm_database(self, tags: list) -> list:
+        """Return the given tags of all packages of the rpm database, as one dict (tag => value) per package
+
+        The rpm database is read directly: faster than dnf (no repository loaded), it gives tags that dnf does not
+        and it also lists the packages excluded in dnf.conf (hidden by dnf). A tag not set is returned empty instead of rpm's '(none)'
+        """
+        # One line per package, values separated by tabs, e.g. rpm -qa --queryformat '%{NAME}\t%{VERSION}\n'
+        # Output decoded as UTF-8 whatever the locale (a vendor name can contain non-ASCII characters)
+        result = subprocess.run(
+            ['/usr/bin/rpm', '-qa', '--queryformat', '\t'.join('%{' + tag + '}' for tag in tags) + '\n'],
+            stdout = subprocess.PIPE,
+            stderr = subprocess.PIPE,
+            encoding = 'utf-8',
+            errors = 'replace',
+            check = False
+        )
+
+        packages = []
+
+        for line in result.stdout.splitlines():
+            values = line.split('\t')
+
+            # Skip a malformed line (a value containing a tab or a line break)
+            if len(values) != len(tags):
+                continue
+
+            packages.append({tag: '' if value == '(none)' else value for tag, value in zip(tags, values)})
+
+        # Quit if an error occurred or if no package was read: rpm exits with 0 on a query format error (e.g. an unknown tag),
+        # and an empty inventory must never be sent
+        if result.returncode != 0 or not packages:
+            raise LinupdateException('could not query the rpm database: ' + (result.stderr.strip() or 'no package found'))
+
+        return packages
+
+
+    @staticmethod
+    def strip_empty_epoch(version: str) -> str:
+        """Remove the epoch of a '[epoch:]version-release.arch' version when it is not set ('0', or '(none)' printed by rpm)
+
+        The versions are thus given as in the inventory ('[epoch:]version-release.arch', epoch omitted when 0) and as apt
+        gives them, e.g. '(none):2.0-1.x86_64' gives '2.0-1.x86_64', '1:3.5.9-1.el9_9.x86_64' is unchanged
+        """
+        return re.sub(r'^(0|\(none\)):', '', version)
+
+
+    @staticmethod
+    def split_package_string(package_string: str) -> tuple:
+        """Split a 'name-[epoch:]version-release[.arch]' string into its name and its version ('[epoch:]version-release[.arch]')
+
+        e.g. 'java-17-openjdk-headless-1:17.0.9.0.9-2.el9.x86_64' gives ('java-17-openjdk-headless', '1:17.0.9.0.9-2.el9.x86_64')
+        The string is split from the right, because a name can contain a dash followed by a digit.
+        Return empty values if the string is not in this format
+        """
+        parts = package_string.rsplit('-', 2)
+
+        if len(parts) != 3 or '' in parts:
+            return '', ''
+
+        return parts[0], parts[1] + '-' + parts[2]
 
 
     def get_available_packages(self, _dist_upgrade: bool = False) -> list:
@@ -196,9 +246,9 @@ class Dnf:
         security_package_names = self.get_security_update_package_names()
 
         # Get list of packages to update sorted by name
-        # e.g. dnf repoquery --upgrades --latest-limit 1 -q -a --qf="%{name} %{version}-%{release}.%{arch} %{repoid}"
+        # e.g. dnf repoquery --upgrades --latest-limit 1 -q -a --qf="%{name} %{epoch}:%{version}-%{release}.%{arch} %{repoid}"
         result = subprocess.run(
-            [self.dnf_command + ' repoquery --upgrades --latest-limit 1 -q --qf="%{name} %{version}-%{release}.%{arch} %{repoid}"'],
+            [self.dnf_command + ' repoquery --upgrades --latest-limit 1 -q --qf="%{name} %{epoch}:%{version}-%{release}.%{arch} %{repoid}"'],
             stdout = subprocess.PIPE, # subprocess.PIPE & subprocess.PIPE are alias of 'capture_output = True'
             stderr = subprocess.PIPE,
             universal_newlines = True, # Alias of 'text = True'
@@ -223,7 +273,7 @@ class Dnf:
             packages_list.append({
                 'name': package[0],
                 'current_version': current_version,
-                'target_version': package[1],
+                'target_version': self.strip_empty_epoch(package[1]),
                 'repository': package[2],
                 'security': package[0] in security_package_names
             })
@@ -240,7 +290,7 @@ class Dnf:
         # Check if the package is installed
         # e.g. dnf list installed wget
         result = subprocess.run(
-            ['/usr/bin/rpm -q ' + package],
+            ['/usr/bin/rpm -q ' + shlex.quote(package)],
             stdout = subprocess.PIPE, # subprocess.PIPE & subprocess.PIPE are alias of 'capture_output = True'
             stderr = subprocess.PIPE,
             universal_newlines = True, # Alias of 'text = True'
@@ -482,8 +532,8 @@ class Dnf:
         restore_status()
 
 
-    def get_history(self, order) -> list:
-        """Return dnf history Ids sorted by modification time"""
+    def get_history(self) -> list:
+        """Return the dnf history Ids, the newest first"""
         # Get history IDs
         result = subprocess.run(
             [self.dnf_command + " history list | tail -n +3 | awk '{print $1}'"],
@@ -498,23 +548,21 @@ class Dnf:
         if result.returncode != 0:
             raise LinupdateException('could not retrieve dnf history: ' + result.stderr)
 
-        # Retrieve history IDs
-        ids = result.stdout.splitlines()
-
-        # If order is oldest, then sort by date in ascending order
-        if order == 'oldest':
-            ids.reverse()
+        # Retrieve history IDs (the other lines are not history entries), the newest first: dnf numbers the transactions
+        # in the order they are made. Sorted here rather than relying on the order of 'dnf history list'
+        ids = sorted([history_id for history_id in result.stdout.split() if re.fullmatch(r'[0-9]+', history_id)], key=int, reverse=True)
 
         del result
 
         return ids
 
 
-    def parse_history(self, ids: list, entries_limit: int) -> list:
-        """Parse all dnf history IDs and return a list of events (JSON)"""
-        # Initialize a limit counter which will be incremented until it reaches the entries_limit
-        limit_counter = 0
+    def parse_history(self, ids: list, latest_event: Optional[dict] = None) -> list:
+        """Parse the dnf history IDs, given the newest first, and return their events (JSON), the oldest first
 
+        latest_event: start date and time ({'date': ..., 'time': ...}) of the last event received by the reposerver, the
+        parsing stops at its history entry: the reposerver has received it and the older ones
+        """
         # Initialize a list of events
         events = []
 
@@ -530,10 +578,6 @@ class Dnf:
             removed_packages_json = []
             downgraded_packages_json = []
             reinstalled_packages_json = []
-
-            # Quit if the limit of entries to send has been reached
-            if limit_counter >= entries_limit:
-                break
 
             # Retrieve informations from dnf history
             # Force the locale to en_US.UTF-8 to avoid parsing issues
@@ -587,6 +631,10 @@ class Dnf:
             date_time_parsed = dateutil_parser.parse(date_time)
             date = date_time_parsed.strftime('%Y-%m-%d')
             time_str = date_time_parsed.strftime('%H:%M:%S')
+
+            # History entry of the last event received by the reposerver: it has received the older ones too
+            if latest_event is not None and date == latest_event['date'] and time_str == latest_event['time']:
+                break
 
             # Skip if there is no lines containing 'Install', 'Dep-Install', 'Upgraded', 'Upgrade', 'Obsoleting', 'Erase', 'Removed', 'Downgrade', 'Reinstall'
             # Note: on CentOS7, it was 'Update' and 'Updated' instead of 'Upgrade' and 'Upgraded'
@@ -652,14 +700,12 @@ class Dnf:
                     continue
 
                 # Retrieve package name, version and repository from package_and_version
-                package_name = re.sub(r'-[0-9].*', '', package_and_version).strip()
-                package_version_and_repository = re.sub(r'^-', '', package_and_version.replace(package_name, '')).strip()
-
-                # Retrieve package version and repository
+                # e.g. 'java-17-openjdk-headless-1:17.0.9.0.9-2.el9.x86_64 @appstream'
                 # Note: dnf5 (Fedora 41+) adds a 'Reason' column (User/Dependency) between version and repository, so
                 # repository is taken as the last field instead of the second one to stay compatible with dnf4's 2-field format
-                package_version = package_version_and_repository.split()[0].strip()
-                repository = package_version_and_repository.split()[-1].strip()
+                fields = package_and_version.split()
+                package_name, package_version = self.split_package_string(fields[0])
+                repository = fields[-1] if len(fields) > 1 else ''
 
                 # Raise exception if package_name or package_version is empty
                 if package_name == '':
@@ -712,7 +758,7 @@ class Dnf:
                 # TODO
                 # if operation == 'obsoleting':
 
-                del package_and_version, package_name, package_version, repository, operation, package_version_and_repository
+                del package_and_version, package_name, package_version, repository, operation, fields
 
             # Create the event JSON object
             event = {
@@ -744,13 +790,15 @@ class Dnf:
             # Add the event to the list of events
             events.append(event)
 
-            limit_counter += 1
-
             del event, date_time, command, packages_altered, date_time_parsed, date, time_str
             del installed_packages_json, installed_dependencies_json
             del upgraded_packages_json, removed_packages_json
             del downgraded_packages_json, reinstalled_packages_json
 
-        del limit_counter, ids
+        del ids
+
+        # Oldest first: the reposerver stores the events in the order received, its last received event then tells
+        # from which history entry the next sending starts
+        events.reverse()
 
         return events

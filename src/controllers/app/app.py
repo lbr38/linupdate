@@ -6,7 +6,6 @@
 from datetime import datetime
 from pathlib import Path
 import sys
-import socket
 import subprocess
 from typing import Any, Optional
 from colorama import Fore, Style
@@ -150,7 +149,7 @@ class App:
 
             sections = [
                 ('System', [
-                    ('Hostname', socket.getfqdn),
+                    ('Hostname', lambda: my_app_config.get_hostname() if my_app_config else my_system.get_fqdn()),
                     ('IP address', lambda: self._summary_ip(my_system)),
                     ('OS', lambda: self._summary_os(my_system, safe)),
                     ('Kernel', my_system.get_kernel),

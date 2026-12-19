@@ -21,7 +21,7 @@ jobs:
         run: shellcheck --version
 
       - name: Check shell scripts
-        run: shellcheck -x .github/scripts/*.sh .github/workflows/packaging/deb/preinst .github/workflows/packaging/deb/postinst .github/workflows/packaging/deb/prerm .github/workflows/packaging/deb/postrm
+        run: shellcheck -x .github/scripts/*.sh templates/linupdate.bash-completion .github/workflows/packaging/deb/preinst .github/workflows/packaging/deb/postinst .github/workflows/packaging/deb/prerm .github/workflows/packaging/deb/postrm
 
   # The oldest supported Python version is 3.6 (CentOS 8 / EL8)
   vermin:
