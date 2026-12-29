@@ -536,6 +536,10 @@ class Apt:
                 # If --keep-oldconf is True, then keep the old configuration files
                 if self.keep_oldconf:
                     cmd += ' -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold'
+                # Else install the new ones (the old ones are saved with the .dpkg-old suffix). Without option, dpkg would ask
+                # the question and fail if nobody can answer (cron job, agent)
+                else:
+                    cmd += ' -o Dpkg::Options::=--force-confnew'
 
                 # If --dry-run is True, then simulate the update
                 if dry_run:

@@ -54,6 +54,46 @@ def test_configuration_stays_split_in_two_files(app_config) -> None:
     assert app_config.get_profile() == 'web-servers'
 
 
+@pytest.fixture(name='module_file')
+def fixture_module_file(app_config, tmp_path, monkeypatch) -> Path:
+    """Enable the reposerver module, with a temporary configuration file"""
+    module_file = tmp_path / 'modules' / 'reposerver.yml'
+    module_file.parent.mkdir()
+    shutil.copy(str(TEMPLATES_DIR / 'modules' / 'reposerver.template.yml'), str(module_file))
+    app_config.append_module('reposerver')
+
+    def open_temporary(path, encoding):
+        return open(path.replace('/etc/linupdate', str(tmp_path)), encoding=encoding)  # pylint: disable=consider-using-with
+
+    monkeypatch.setattr('src.controllers.app.config.open', open_temporary, raising=False)
+    return module_file
+
+
+@pytest.mark.parametrize('token, printed', [('host-token', '********'), ('', '')], ids=['registered', 'not registered'])
+def test_show_config_masks_the_token(app_config, module_file, capsys, token, printed) -> None:
+    """The token of the reposerver is masked, unless there is none, and the other settings are printed"""
+    edit_yaml(module_file, lambda content: content['client']['auth'].update(id='host-id', token=token))
+    configuration = read_yaml(module_file)
+
+    app_config.show_config()
+
+    output = capsys.readouterr().out
+    assert 'host-token' not in output
+    assert read_yaml(module_file) == configuration
+
+    configuration['client']['auth']['token'] = printed
+    assert yaml.safe_load(output[output.index('agent:'):]) == configuration
+
+
+def test_show_config_with_an_empty_module_file(app_config, module_file, capsys) -> None:
+    """An empty module configuration file does not prevent from printing the configuration"""
+    module_file.write_text('', encoding='utf-8')
+
+    app_config.show_config()
+
+    assert 'Module reposerver configuration' in capsys.readouterr().out
+
+
 def test_set_exclusion_appends_without_duplicates(app_config) -> None:
     """Exclusions are appended once, 'None' clears them"""
     app_config.set_exclusion('kernel.*,nginx')
@@ -82,6 +122,46 @@ def test_set_mail_recipient(app_config) -> None:
 
     app_config.set_mail_recipient('None')
     assert app_config.get_mail_recipient() == []
+
+
+@pytest.mark.parametrize('setter, getter', [
+    ('set_mail_recipient', 'get_mail_recipient'),
+    ('set_exclusion', 'get_exclusion'),
+    ('set_major_exclusion', 'get_major_exclusion'),
+    ('set_service_to_reload', 'get_service_to_reload'),
+    ('set_service_to_restart', 'get_service_to_restart'),
+])
+def test_replace_a_list(app_config, setter, getter) -> None:
+    """The items passed replace the list, without the spaces around them, the empty ones and the duplicates"""
+    getattr(app_config, setter)('a,b')
+
+    getattr(app_config, setter)(' b, c ,,b', replace=True)
+    assert getattr(app_config, getter)() == ['b', 'c']
+
+    getattr(app_config, setter)('', replace=True)
+    assert getattr(app_config, getter)() == []
+
+
+def test_add_to_a_null_list(app_config) -> None:
+    """A list without value in the configuration file (null) is an empty one"""
+    edit_yaml(app_config.update_file, lambda content: content['update']['packages']['exclude'].update(always=None))
+    app_config.set_exclusion('nginx')
+
+    assert app_config.get_exclusion() == ['nginx']
+
+
+@pytest.mark.parametrize('port, error', [
+    ('smtp', 'port must be an integer'),
+    (None, 'port must be an integer'),
+    ('0', 'port must be between 1 and 65535'),
+    (65536, 'port must be between 1 and 65535'),
+])
+def test_set_mail_smtp_port_rejects_invalid_values(app_config, port, error) -> None:
+    """An invalid port is rejected and the configuration is left untouched"""
+    with pytest.raises(LinupdateException, match=error):
+        app_config.set_mail_smtp_port(port)
+
+    assert app_config.get_mail_smtp_port() == 25
 
 
 def test_set_log_retention_days(app_config) -> None:

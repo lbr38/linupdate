@@ -46,17 +46,27 @@ class Module:
         print(Style.RESET_ALL, end='\n')
 
 
+    def get_names(self, modules: str) -> List[str]:
+        """Return the names of comma separated modules (without duplicates), raise an exception if one of them does not exist"""
+        names = list(dict.fromkeys(name.strip().lower() for name in modules.split(',') if name.strip()))
+
+        if not names:
+            raise LinupdateException('Module name is required')
+
+        for name in names:
+            if not self.exists(name):
+                raise LinupdateException('Module ' + name + ' does not exist')
+
+        return names
+
+
     def enable(self, module) -> None:
         """Enable a module"""
         # Retrieve configuration
         configuration = self.config_controller.get_conf()
 
-        # Loop through modules (remove duplicates)
-        for mod in list(dict.fromkeys(module.split(','))):
-            # Check if module exists
-            if not self.exists(mod):
-                raise LinupdateException('Module ' + mod + ' does not exist')
-
+        # Loop through modules
+        for mod in self.get_names(module):
             # Continue if module is already enabled
             if mod not in configuration['modules']['enabled']:
                 # Add enabled module in configuration
@@ -80,12 +90,8 @@ class Module:
         # Retrieve configuration
         configuration = self.config_controller.get_conf()
 
-        # Loop through modules (remove duplicates)
-        for mod in list(dict.fromkeys(module.split(','))):
-            # Check if module exists
-            if not self.exists(mod):
-                raise LinupdateException('Module ' + mod + ' does not exist')
-
+        # Loop through modules
+        for mod in self.get_names(module):
             # Disable module
             if mod in configuration['modules']['enabled']:
                 self.config_controller.remove_module(mod)

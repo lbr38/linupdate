@@ -221,6 +221,10 @@ test_memory_limit() {
     linupdate --memory-limit 512M
     assert_service_property MemoryMax 536870912
     linupdate --memory-limit | grep -qF 512M || fail "--memory-limit does not print 512M"
+
+    # A value that systemd does not understand would remove the limit
+    expect_fail "Memory limit must be a number of bytes" --memory-limit 512Mo
+    assert_service_property MemoryMax 536870912
 }
 
 test_oom_score() {
@@ -244,6 +248,14 @@ test_restart_request() {
     main_pid=$(service_property MainPID)
     [ "$(cat "/proc/${main_pid}/oom_score_adj")" = "300" ] || fail "OOM score of the restarted service is not 300"
     echo "Assertion OK: OOM score applied to the restarted service"
+}
+
+test_reset_tuning() {
+    linupdate --reset cpu-priority,memory-limit,oom-score
+    assert_service_property CPUWeight 100
+    assert_service_property CPUQuotaPerSecUSec 1s
+    assert_service_property MemoryMax 1073741824
+    assert_service_property OOMScoreAdjust 500
 }
 
 # The service starts the reposerver agent, which connects to the reposerver
@@ -333,6 +345,8 @@ run_test "service memory limit" test_memory_limit
 run_test "service OOM score" test_oom_score
 
 run_test "service restart request" test_restart_request
+
+run_test "reset the service settings" test_reset_tuning
 
 run_test "reposerver agent" test_reposerver_agent
 

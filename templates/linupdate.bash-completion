@@ -21,7 +21,7 @@ _linupdate_module()
 
     case "$module" in
         reposerver)
-            opts="--help --url --api-key --ip --verify-ssl --behind-nat --public-ip
+            opts="--help --reset --url --api-key --ip --verify-ssl --behind-nat --public-ip
                   --get-packages-conf-from-reposerver --get-repos-from-reposerver --remove-existing-repos --source-repo-format
                   --agent-enable --agent-listen-enable --register --unregister
                   --get-profile-packages-conf --get-profile-repos --send-general-info --send-packages-info --send-all-info"
@@ -30,6 +30,9 @@ _linupdate_module()
                     values="true false" ;;
                 --public-ip) values="auto" ;;
                 --source-repo-format) values="legacy deb822" ;;
+                --reset)
+                    values="verify-ssl url behind-nat public-ip get-packages-conf-from-reposerver get-repos-from-reposerver
+                            remove-existing-repos source-repo-format agent-enable agent-listen-enable" ;;
                 --url|--api-key|--ip) values="" ;;
                 *) values="$opts" ;;
             esac
@@ -68,7 +71,7 @@ _linupdate()
         esac
     done
 
-    opts="--help --version --debug --show-config --profile --env
+    opts="--help --version --debug --show-config --reset --profile --env
           --mail-enable --mail-recipient --mail-smtp-host --mail-smtp-port --log-retention-days --hostname
           --update --dist-upgrade --dry-run --keep-oldconf --clear-cache --assume-yes --check-updates --ignore-exclusions
           --exit-on-package-update-error --reboot --exclude --exclude-major --service-reload --service-restart
@@ -76,9 +79,13 @@ _linupdate()
           --cpu-priority --memory-limit --oom-score"
 
     case "$prev" in
-        --mail-enable|--exit-on-package-update-error) values="true false" ;;
+        --mail-enable|--exit-on-package-update-error|--keep-oldconf) values="true false" ;;
         --cpu-priority) values="high medium low" ;;
         --mod-enable|--mod-disable) values="$(_linupdate_modules)" ;;
+        --reset)
+            values="profile env mail-enable mail-recipient mail-smtp-host mail-smtp-port log-retention-days hostname
+                    exit-on-package-update-error exclude exclude-major service-reload service-restart
+                    cpu-priority memory-limit oom-score" ;;
         # Free values: nothing to propose
         --profile|-p|--env|-e|--mail-recipient|--mail-smtp-host|--mail-smtp-port|--log-retention-days|--hostname|\
         --update|-u|--exclude|--exclude-major|--service-reload|--service-restart|--memory-limit|--oom-score)

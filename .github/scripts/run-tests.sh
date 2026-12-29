@@ -34,6 +34,7 @@ LINUPDATE_PROFILE="${LINUPDATE_PROFILE:-ci-default}"
 #   linupdate-ci-major    : 2.0 (major update, excluded on major update)
 #   linupdate-ci-minor    : 1.1 (minor update, matches the major update exclusions but must be installed)
 #   linupdate-ci-held     : 1.1 (excluded by the administrator with apt-mark hold or in dnf.conf, must never be updated)
+# The deb packages include a configuration file (/etc/<package>.conf), modified after the installation to test --keep-oldconf
 CI_REPO_DIR="/tmp/linupdate-ci-repo"
 DUMMY_PACKAGES="linupdate-ci-excluded linupdate-ci-major linupdate-ci-minor linupdate-ci-held"
 DUMMY_PACKAGES_LIST="linupdate-ci-excluded,linupdate-ci-major,linupdate-ci-minor,linupdate-ci-held"
@@ -97,8 +98,10 @@ build_dummy_package() {
     build_dir=$(mktemp -d)
 
     if [ "$OS_FAMILY" = "debian" ]; then
-        mkdir -p "${build_dir}/DEBIAN"
-        chmod 755 "$build_dir" "${build_dir}/DEBIAN"
+        mkdir -p "${build_dir}/DEBIAN" "${build_dir}/etc"
+        chmod 755 "$build_dir" "${build_dir}/DEBIAN" "${build_dir}/etc"
+        echo "version ${version}" > "${build_dir}/etc/${name}.conf"
+        echo "/etc/${name}.conf" > "${build_dir}/DEBIAN/conffiles"
         cat > "${build_dir}/DEBIAN/control" << EOF
 Package: ${name}
 Version: ${version}
@@ -187,7 +190,22 @@ EOF
 
     for package in $DUMMY_PACKAGES; do
         assert_version "$package" 1.0
+
+        if [ "$OS_FAMILY" = "debian" ]; then
+            echo "modified by the administrator" > "/etc/${package}.conf"
+        fi
     done
+}
+
+# Check the content of the configuration file of a dummy package (deb only), and of the other one saved by dpkg.
+# Usage: assert_conffile <package> <expected content> <suffix of the saved file> <expected content of the saved file>
+assert_conffile() {
+    local file="/etc/$1.conf"
+
+    [ "$OS_FAMILY" = "debian" ] || return 0
+    grep -qxF "$2" "$file" || fail "${file}: expected '$2', got '$(cat "$file")'"
+    grep -qxF "$4" "${file}.$3" || fail "${file}.$3: expected '$4'"
+    echo "Assertion OK: ${file} contains '$2', ${file}.$3 contains '$4'"
 }
 
 remove_ci_repository() {
@@ -286,25 +304,29 @@ test_dry_run() {
     assert_exclusions_restored
 }
 
-# Excluded packages and major updates matching the major update exclusions must not be installed
+# Excluded packages and major updates matching the major update exclusions must not be installed.
+# The modified configuration files are kept by default
 test_exclusions() {
-    linupdate --update "$DUMMY_PACKAGES_LIST" --assume-yes
+    linupdate --update "$DUMMY_PACKAGES_LIST" --assume-yes < /dev/null
 
     assert_version linupdate-ci-excluded 1.0
     assert_version linupdate-ci-major 1.0
     assert_version linupdate-ci-minor 1.1
     assert_version linupdate-ci-held 1.0
+    assert_conffile linupdate-ci-minor "modified by the administrator" dpkg-dist "version 1.1"
     assert_exclusions_restored
 }
 
-# --ignore-exclusions must install excluded packages, but not the ones excluded by the administrator
+# --ignore-exclusions must install excluded packages, but not the ones excluded by the administrator.
+# --keep-oldconf false replaces the modified configuration files, without any question
 test_ignore_exclusions() {
-    linupdate --update "$DUMMY_PACKAGES_LIST" --ignore-exclusions --assume-yes
+    linupdate --update "$DUMMY_PACKAGES_LIST" --ignore-exclusions --assume-yes --keep-oldconf false < /dev/null
 
     assert_version linupdate-ci-excluded 1.1
     assert_version linupdate-ci-major 2.0
     assert_version linupdate-ci-minor 1.1
     assert_version linupdate-ci-held 1.0
+    assert_conffile linupdate-ci-excluded "version 1.1" dpkg-old "modified by the administrator"
     assert_exclusions_restored
 }
 
@@ -314,6 +336,10 @@ test_full_update_keeps_admin_exclusions() {
 
     assert_version linupdate-ci-held 1.0
     assert_exclusions_restored
+}
+
+test_register_with_environment() {
+    LINUPDATE_API_KEY="$REPOSITORY_TEST_TOKEN" linupdate --mod-configure reposerver --unregister --register
 }
 
 # Repositories retrieved from the reposerver: existing ones removed, new ones in the configured format
@@ -444,6 +470,20 @@ assert_yaml "$UPDATE_CONF" "conf['post_update']['services']['restart'] == ['ngin
 run_test "get services to restart after update" \
     linupdate --service-restart
 
+run_test "set several options in one command" \
+    linupdate --env dev --mail-smtp-port 587 --hostname ci.linupdate.invalid --service-reload "nginx, php-fpm" --exit-on-package-update-error false -y
+assert_yaml "$LINUPDATE_CONF" "conf['main']['environment'] == 'dev' and conf['main']['mail']['smtp_port'] == 587 and conf['main']['hostname'] == 'ci.linupdate.invalid'"
+assert_yaml "$UPDATE_CONF" "conf['post_update']['services']['reload'] == ['php-fpm', 'nginx'] and conf['update']['exit_on_package_update_error'] is False"
+
+run_test "reset options" \
+    linupdate --reset env,mail-smtp-port,hostname,exit-on-package-update-error
+assert_yaml "$LINUPDATE_CONF" "conf['main']['environment'] == 'prod' and conf['main']['mail']['smtp_port'] == 25 and conf['main']['hostname'] == ''"
+assert_yaml "$UPDATE_CONF" "conf['update']['exit_on_package_update_error'] is True"
+
+run_test "replace a list" \
+    linupdate --reset service-reload --service-reload php-fpm
+assert_yaml "$UPDATE_CONF" "conf['post_update']['services']['reload'] == ['php-fpm']"
+
 #
 # Invalid arguments: exit code 1, an error message, and the configuration left untouched
 #
@@ -479,6 +519,24 @@ run_test "reject out of range OOM score" \
 
 run_test "reject --update without package" \
     expect_fail "Package(s) name must be specified" --update
+
+run_test "reject invalid boolean" \
+    expect_fail "--mail-enable must be true or false" --mail-enable yes
+
+run_test "reject memory limit ignored by systemd" \
+    expect_fail "Memory limit must be a number of bytes" --memory-limit 512Mo
+
+run_test "reject long option with a single dash" \
+    expect_fail "Unknown argument(s)" -yes
+
+run_test "reject configuration and update options in the same command" \
+    expect_fail "--exclude prints or changes the configuration, it cannot be used with the update option --dry-run" --dry-run --exclude nginx
+
+run_test "reject unknown option to reset" \
+    expect_fail "cannot reset unknown option foo" --reset profile,foo
+
+run_test "reject all the options if one of them is invalid" \
+    expect_fail "Could not set mail SMTP port" --profile other --mail-smtp-port 0 --env dev
 
 [ "$(config_checksum)" = "$CONFIG_CHECKSUM" ] || fail "configuration files changed after rejected arguments"
 echo "Assertion OK: configuration unchanged after rejected arguments"
@@ -520,6 +578,11 @@ run_test "remove CI repository and dummy packages" remove_ci_repository
 run_test "list available modules" \
     linupdate --mod-list
 
+run_test "configure reposerver module before it is enabled" \
+    linupdate --mod-configure reposerver --verify-ssl true
+assert_yaml "$REPOSERVER_CONF" "conf['client']['verify_ssl'] is True"
+assert_yaml "$LINUPDATE_CONF" "'reposerver' not in conf['modules']['enabled']"
+
 run_test "enable reposerver module" \
     linupdate --mod-enable reposerver
 assert_yaml "$LINUPDATE_CONF" "'reposerver' in conf['modules']['enabled']"
@@ -532,7 +595,21 @@ run_test "configure reposerver module" \
     linupdate --mod-configure reposerver --url "$REPOSERVER_URL"
 assert_yaml "$REPOSERVER_CONF" "conf['reposerver']['url'] == '${REPOSERVER_URL%/}'"
 
+run_test "set several reposerver options in one command" \
+    linupdate --mod-configure reposerver --behind-nat true --public-ip 192.0.2.10 --agent-listen-enable false
+assert_yaml "$REPOSERVER_CONF" "conf['client']['nat'] == {'enabled': True, 'public_ip': '192.0.2.10'} and conf['agent']['listen']['enabled'] is False"
+
+run_test "reset reposerver options" \
+    linupdate --mod-configure reposerver --reset behind-nat,public-ip,agent-listen-enable
+assert_yaml "$REPOSERVER_CONF" "conf['client']['nat'] == {'enabled': False, 'public_ip': ''} and conf['agent']['listen']['enabled'] is True"
+
 CONFIG_CHECKSUM=$(config_checksum)
+
+run_test "print a reposerver option without changing it" \
+    linupdate --mod-configure reposerver --get-packages-conf-from-reposerver
+
+run_test "reject invalid reposerver boolean" \
+    expect_fail "--verify-ssl must be true or false" --mod-configure reposerver --verify-ssl yes
 
 run_test "reject reposerver URL without http(s) scheme" \
     expect_fail "reposerver URL must start with http:// or https://" --mod-configure reposerver --url ftp://reposerver.example.com
@@ -544,7 +621,7 @@ run_test "reject unknown reposerver argument" \
     expect_fail "Unknown argument(s)" --mod-configure reposerver --this-option-does-not-exist
 
 run_test "reject register without API key" \
-    expect_fail "you must specify an API key" --mod-configure reposerver --register
+    expect_fail "you must specify an API key" --mod-configure reposerver --url http://other.linupdate.invalid --register
 
 run_test "reject register with invalid IP" \
     expect_fail "invalid IP address" --mod-configure reposerver --register --api-key dummy --ip not-an-ip
@@ -560,6 +637,9 @@ if [ -z "$REPOSITORY_TEST_URL" ] || [ -z "$REPOSITORY_TEST_TOKEN" ]; then
 else
     run_test "register to reposerver" \
         linupdate --mod-configure reposerver --api-key "${REPOSITORY_TEST_TOKEN}" --register
+    assert_yaml "$REPOSERVER_CONF" "conf['client']['auth']['id'] and conf['client']['auth']['token']"
+
+    run_test "unregister and register again, with the API key in the environment" test_register_with_environment
     assert_yaml "$REPOSERVER_CONF" "conf['client']['auth']['id'] and conf['client']['auth']['token']"
 
     run_test "send all informations to reposerver" \

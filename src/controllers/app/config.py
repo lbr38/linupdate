@@ -6,6 +6,7 @@
 from pathlib import Path
 import re
 import shutil
+from typing import Any
 import yaml
 from colorama import Style
 
@@ -17,6 +18,9 @@ from src.controllers.linupdate_exception import LinupdateException
 # Hostname: dot separated labels of letters, digits, '-' and '_' ('-' neither first nor last), 253 characters max
 HOSTNAME_LABEL = r'[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?'
 HOSTNAME_REGEX = re.compile(r'^' + HOSTNAME_LABEL + r'(\.' + HOSTNAME_LABEL + r')*$')
+
+# Settings of the modules that must not be printed
+SECRETS = ['token']
 
 class Config:
     """Read, check and write the main linupdate configuration."""
@@ -249,8 +253,19 @@ class Config:
             raise LinupdateException('Could not write configuration file ' + self.update_file + ': ' + str(e)) from e
 
 
+    def mask_secrets(self, configuration: Any) -> Any:
+        """Return the configuration with its secrets masked (an empty one is left as it is, to show that it is not set)"""
+        if not isinstance(configuration, dict):
+            return configuration
+
+        return {
+            key: '********' if key in SECRETS and value else self.mask_secrets(value)
+            for key, value in configuration.items()
+        }
+
+
     def show_config(self) -> None:
-        """Print linupdate configuration to console (yaml format)"""
+        """Print linupdate configuration to console (yaml format), without the secrets as the output is also saved in the logs"""
         try:
             # Open main YAML config file:
             with open(self.config_file, encoding='utf-8') as stream:
@@ -293,7 +308,7 @@ class Config:
 
                             with open('/etc/linupdate/modules/' + module + '.yml', encoding='utf-8') as stream:
                                 try:
-                                    module_conf = yaml.safe_load(stream)
+                                    module_conf = self.mask_secrets(yaml.safe_load(stream))
 
                                 except yaml.YAMLError as e:
                                     raise LinupdateException(str(e)) from e
@@ -370,21 +385,33 @@ class Config:
         return configuration['main']['mail']['enabled']
 
 
-    def set_mail_recipient(self, recipient: str = 'None') -> None:
-        """Get mail recipient(s)"""
+    @staticmethod
+    def update_list(current: list, items: str, replace: bool) -> list:
+        """Return a list with the comma separated items added to it, or only these items if replace is True
+
+        The spaces around the items, the empty items and the duplicates are ignored. 'None' clears the list (former syntax of --reset),
+        the items following it are then added
+        """
+        updated = [] if replace else list(current or [])
+
+        for item in items.split(','):
+            item = item.strip()
+
+            if item == 'None':
+                updated = []
+            elif item and item not in updated:
+                updated.append(item)
+
+        return updated
+
+
+    def set_mail_recipient(self, recipient: str = 'None', replace: bool = False) -> None:
+        """Add mail recipient(s) to the current ones, or replace them"""
         # Get current configuration
         configuration = self.get_conf()
 
-        # If recipient is set to 'None', set empty list
-        if recipient == 'None':
-            configuration['main']['mail']['recipient'] = []
-
-        else:
-            # For each recipient, append it to the list if not already in
-            for item in recipient.split(","):
-                if item not in configuration['main']['mail']['recipient']:
-                    # Append recipient
-                    configuration['main']['mail']['recipient'].append(item)
+        # Set recipients
+        configuration['main']['mail']['recipient'] = self.update_list(configuration['main']['mail']['recipient'], recipient, replace)
 
         # Write config file
         self.write_conf(configuration)
@@ -424,13 +451,29 @@ class Config:
         return smtp_host
 
 
+    @staticmethod
+    def check_mail_smtp_port(smtp_port) -> int:
+        """Return the mail smtp port to set, raise an exception if it is not valid"""
+        try:
+            port = int(smtp_port)
+        except (TypeError, ValueError) as e:
+            raise LinupdateException('port must be an integer') from e
+
+        if not 1 <= port <= 65535:
+            raise LinupdateException('port must be between 1 and 65535')
+
+        return port
+
+
     def set_mail_smtp_port(self, smtp_port: int) -> None:
         """Set mail smtp host port"""
+        smtp_port = self.check_mail_smtp_port(smtp_port)
+
         # Get current configuration
         configuration = self.get_conf()
 
         # Set smtp port
-        configuration['main']['mail']['smtp_port'] = int(smtp_port)
+        configuration['main']['mail']['smtp_port'] = smtp_port
 
         # Write config file
         self.write_conf(configuration)
@@ -462,6 +505,14 @@ class Config:
         self.write_conf(configuration)
 
 
+    def get_exit_on_package_update_error(self) -> bool:
+        """Get exit on package update error"""
+        # Get current configuration
+        configuration = self.get_conf()
+
+        return configuration['update']['exit_on_package_update_error']
+
+
     def get_exclusion(self) -> list:
         """Return linupdate packages exclude list from config file"""
         # Get current configuration
@@ -470,21 +521,14 @@ class Config:
         return configuration['update']['packages']['exclude']['always']
 
 
-    def set_exclusion(self, exclude: str = 'None') -> None:
-        """Set linupdate packages exclude list in config file"""
+    def set_exclusion(self, exclude: str = 'None', replace: bool = False) -> None:
+        """Add packages to the linupdate exclude list in config file, or replace the list"""
         # Get current configuration
         configuration = self.get_conf()
 
-        # If exclude is set to 'None', set empty list
-        if exclude == 'None':
-            configuration['update']['packages']['exclude']['always'] = []
-
-        else:
-            # For each package to exclude, append it to the list if not already in
-            for item in exclude.split(","):
-                if item not in configuration['update']['packages']['exclude']['always']:
-                    # Append exclude
-                    configuration['update']['packages']['exclude']['always'].append(item)
+        # Set exclusions
+        exclusions = configuration['update']['packages']['exclude']
+        exclusions['always'] = self.update_list(exclusions['always'], exclude, replace)
 
         # Write config file
         self.write_conf(configuration)
@@ -498,21 +542,14 @@ class Config:
         return configuration['update']['packages']['exclude']['on_major_update']
 
 
-    def set_major_exclusion(self, exclude: str ='None') -> None:
-        """Set linupdate packages exclude list on major update in config file"""
+    def set_major_exclusion(self, exclude: str = 'None', replace: bool = False) -> None:
+        """Add packages to the linupdate exclude list on major update in config file, or replace the list"""
         # Get current configuration
         configuration = self.get_conf()
 
-        # If exclude is set to 'None', set empty list
-        if exclude == 'None':
-            configuration['update']['packages']['exclude']['on_major_update'] = []
-
-        else:
-            # For each package to exclude, append it to the list if not already in
-            for item in exclude.split(","):
-                if item not in configuration['update']['packages']['exclude']['on_major_update']:
-                    # Append exclude
-                    configuration['update']['packages']['exclude']['on_major_update'].append(item)
+        # Set exclusions
+        exclusions = configuration['update']['packages']['exclude']
+        exclusions['on_major_update'] = self.update_list(exclusions['on_major_update'], exclude, replace)
 
         # Write config file
         self.write_conf(configuration)
@@ -526,21 +563,14 @@ class Config:
         return configuration['post_update']['services']['reload']
 
 
-    def set_service_to_reload(self, services: str = 'None') -> None:
-        """Set services to reload"""
+    def set_service_to_reload(self, services: str = 'None', replace: bool = False) -> None:
+        """Add services to reload to the current ones, or replace them"""
         # Get current configuration
         configuration = self.get_conf()
 
-        # If services is set to 'None', set empty list
-        if services == 'None':
-            configuration['post_update']['services']['reload'] = []
-
-        else:
-            # For each service to reload, append it to the list if not already in
-            for item in services.split(","):
-                if item not in configuration['post_update']['services']['reload']:
-                    # Append service
-                    configuration['post_update']['services']['reload'].append(item)
+        # Set services
+        current = configuration['post_update']['services']
+        current['reload'] = self.update_list(current['reload'], services, replace)
 
         # Write config file
         self.write_conf(configuration)
@@ -554,21 +584,14 @@ class Config:
         return configuration['post_update']['services']['restart']
 
 
-    def set_service_to_restart(self, services: str = 'None') -> None:
-        """Set services to restart"""
+    def set_service_to_restart(self, services: str = 'None', replace: bool = False) -> None:
+        """Add services to restart to the current ones, or replace them"""
         # Get current configuration
         configuration = self.get_conf()
 
-        # If services is set to 'None', set empty list
-        if services == 'None':
-            configuration['post_update']['services']['restart'] = []
-
-        else:
-            # For each service to restart, append it to the list if not already in
-            for item in services.split(","):
-                if item not in configuration['post_update']['services']['restart']:
-                    # Append service
-                    configuration['post_update']['services']['restart'].append(item)
+        # Set services
+        current = configuration['post_update']['services']
+        current['restart'] = self.update_list(current['restart'], services, replace)
 
         # Write config file
         self.write_conf(configuration)
@@ -606,9 +629,9 @@ class Config:
         return int(configuration['main']['log_retention_days'])
 
 
-    def set_log_retention_days(self, days: int) -> None:
-        """Set log retention days in config file"""
-        # Validate input
+    @staticmethod
+    def check_log_retention_days(days) -> int:
+        """Return the log retention days to set, raise an exception if they are not valid"""
         try:
             days_int = int(days)
         except Exception as e:
@@ -617,9 +640,16 @@ class Config:
         if days_int < 0:
             raise LinupdateException('log_retention_days must be >= 0')
 
+        return days_int
+
+
+    def set_log_retention_days(self, days: int) -> None:
+        """Set log retention days in config file"""
+        days = self.check_log_retention_days(days)
+
         configuration = self.get_conf()
 
-        configuration['main']['log_retention_days'] = days_int
+        configuration['main']['log_retention_days'] = days
 
         # Write config file
         self.write_conf(configuration)
@@ -643,13 +673,20 @@ class Config:
         return System().get_fqdn()
 
 
-    def set_hostname(self, hostname: str) -> None:
-        """Set hostname in config file, 'None' to auto-detect it"""
+    def check_hostname(self, hostname: str) -> str:
+        """Return the hostname to set, raise an exception if it is not valid. Empty or 'None' (former syntax of --reset) to auto-detect it"""
         if hostname == 'None':
-            hostname = ''
+            return ''
 
         if hostname and not self.is_valid_hostname(hostname):
             raise LinupdateException('invalid hostname ' + str(hostname))
+
+        return hostname
+
+
+    def set_hostname(self, hostname: str) -> None:
+        """Set hostname in config file, empty to auto-detect it"""
+        hostname = self.check_hostname(hostname)
 
         configuration = self.get_conf()
 

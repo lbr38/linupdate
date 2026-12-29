@@ -6,6 +6,43 @@ The section of the current version is used by the CI as the GitHub release notes
 (see .github/scripts/generate-changelog.sh). Format: "**Section**" lines followed by "- item" lines.
 -->
 
+## 3.19.0
+
+**Command line options**
+
+- New `--reset` option, to restore the default value of one or several configuration options, the ones of the reposerver module included (e.g. `--reset hostname,exclude`, `--mod-configure reposerver --reset public-ip`). `None` is still accepted by the options that used it, but it is not documented anymore
+- A list can now be replaced in one command, by resetting it and passing the new values (e.g. `--reset exclude --exclude "nginx,php"`). Without `--reset`, the values are still added to the list
+- An option taking a list can now be passed several times in the same command (e.g. `--exclude nginx --exclude php`, `--update nginx --update php`): only the last one was taken into account
+- Several configuration options can now be passed in the same command (e.g. `--profile web --env dev`, or `--mod-configure reposerver --url <url> --api-key <api-key> --register`): only one of them was applied, the other ones were ignored without any message. All the values are checked first, nothing is changed if one of them is refused
+- The API key used to register to the reposerver can now be set in the `LINUPDATE_API_KEY` environment variable instead of `--api-key`, to keep it out of the list of processes
+- `--keep-oldconf` now accepts `true` or `false`: the configuration files were always kept, `--keep-oldconf false` replaces them with the ones of the packages (Debian based systems)
+- `--mod-enable` and `--mod-disable` now ignore the case of the names and the spaces around them, and check all the names before enabling or disabling a module
+- `--debug` was ignored when passed with `--mod-configure`
+
+**Commands that may have to be changed in scripts**
+
+- A configuration option and an update option (e.g. `--dry-run --exclude nginx`) are now refused in the same command: the configuration was changed, then linupdate exited without taking the update option into account. Use two commands. `--assume-yes` and `--debug` are still accepted in any command
+- The options taking `true` or `false` now refuse any other value (e.g. `--verify-ssl yes`, `--mail-enable True`), which was read as `false`
+- `--exit-on-package-update-error`, `--agent-enable`, `--agent-listen-enable`, `--get-packages-conf-from-reposerver`, `--get-repos-from-reposerver` and `--remove-existing-repos` now print the current value when they are passed without value (or with an empty one), as the other options do: they were set to `false`
+- The spaces around the values of a list are now ignored: `--exclude "nginx, php"` did not exclude `php`. Run the command again on the hosts configured this way, the upgrade does not change their configuration
+- `--memory-limit` now refuses the values that systemd does not understand (e.g. `512Mo` instead of `512M`): they were ignored, the service had no memory limit anymore (set it again on the hosts configured this way). `--mail-smtp-port` now only accepts a port between 1 and 65535
+- The value of a short option must now be separated from it (e.g. `-p web` instead of `-pweb`), so that a long option passed with a single dash is refused: `-yes` was read as `-y -e s` and set the environment to `s`
+- An empty value (e.g. an empty variable in a script) still prints the current value of the option without changing it, a warning is now printed
+- `--show-config` now masks the token of the reposerver, which can still be read in `/etc/linupdate/modules/reposerver.yml`. It was printed in clear, and saved in the log of the command: the logs of the previous versions (`/var/log/linupdate`) may still contain it
+
+**Packages update**
+
+- Debian based systems: fixed the update of the packages when the reposerver requests it without keeping the configuration files. It failed for a package whose configuration file had been modified, as dpkg asked which one to use. The configuration file of the package is now installed, the modified one is saved with the `.dpkg-old` suffix
+- The exclusions and the services to restart retrieved from the reposerver were cleared, then set: an update running meanwhile could read empty lists. They are now replaced at once
+
+**Reposerver module**
+
+- Fixed `--mod-configure reposerver` failing with `reposerver configuration file /etc/linupdate/modules/reposerver.yml does not exist` when the module had never been enabled, or when its configuration file was removed or empty: the default configuration file is now generated
+
+**Other changes**
+
+- Fixed the value `null` being ignored by all the options (e.g. `--profile null`, `--exclude null`, `--update null`): the option was considered as not passed, so linupdate went on with the update of all packages instead of setting the value
+
 ## 3.18.0
 
 **Reposerver module**
