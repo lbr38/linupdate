@@ -2,10 +2,62 @@
 
 """Redirection of stdout and stderr to the console and a log file."""
 
+import contextlib
+import io
 import logging
 import sys
 from pathlib import Path
 from src.controllers.app.utils import Utils
+
+# By default, an error while writing a line (console closed, full disk...) is printed to stderr. It is redirected here too: this
+# error would also have to be written, and so on until there is no memory left. Ignore it, linupdate must finish what it is doing
+logging.raiseExceptions = False
+
+
+def replace_unprintable_characters() -> None:
+    """Print '?' instead of the characters the console does not know (locale without UTF-8), rather than raising an exception"""
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
+
+    # Python 3.6 (RHEL 8)
+    elif sys.stdout is not None:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, sys.stdout.encoding, 'replace', line_buffering=True)
+
+
+def ignore_output_errors() -> None:
+    """Lose what cannot be written to stdout and stderr, rather than raising an exception (linupdate service)
+
+    The outputs of the services are closed when the journal of systemd is stopped, until they are restarted. The service and its
+    agents must go on, and finish what they are doing (e.g. the update of a package)
+    """
+    if sys.stdout is not None:
+        sys.stdout = SafeStream(sys.stdout)
+
+    if sys.stderr is not None:
+        sys.stderr = SafeStream(sys.stderr)
+
+
+class SafeStream:
+    """Output stream whose write errors are ignored."""
+    def __init__(self, stream) -> None:
+        self.stream = stream
+
+    def write(self, data) -> int:
+        """Write data to the stream, if it is possible."""
+        with contextlib.suppress(OSError):
+            self.stream.write(data)
+
+        return len(data)
+
+    def flush(self) -> None:
+        """Flush the stream, if it is possible."""
+        with contextlib.suppress(OSError):
+            self.stream.flush()
+
+    def __getattr__(self, name):
+        # Same as the stream for everything else (e.g. fileno(), to start a process with the same output)
+        return getattr(self.stream, name)
+
 
 class StreamToLogger:
     """Redirect stdout and stderr to the console and to a log file (without ANSI codes)."""
@@ -109,7 +161,10 @@ class StreamToLogger:
         sys.stderr = self.original_stderr
 
         # Properly close handlers to avoid resource leaks
-        self.file_handler.close()
+        # The end of the log is lost if the disk is full, this is not an error of what was logged
+        with contextlib.suppress(OSError):
+            self.file_handler.close()
+
         self.console_handler.close()
 
         # Do not log SystemExit and KeyboardInterrupt which are normal exits

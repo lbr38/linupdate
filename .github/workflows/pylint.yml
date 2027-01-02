@@ -12,7 +12,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # apt (python3-apt) and pyinotify are not installed: they are listed in ignored-modules (.pylintrc)
+      # apt and apt_pkg (python3-apt) are not installed: they are listed in ignored-modules (.pylintrc)
       - name: Install pylint and dependencies
         run: pip install pylint pytest tabulate colorama python-dateutil PyYAML simplejson distro requests websocket-client psutil rich
 

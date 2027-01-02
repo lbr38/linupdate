@@ -154,7 +154,7 @@ class App:
                     ('OS', lambda: self._summary_os(my_system, safe)),
                     ('Kernel', my_system.get_kernel),
                     ('Uptime', lambda: self._format_duration(datetime.now().timestamp() - my_system.get_uptime())),
-                    ('Reboot pending', lambda: Fore.YELLOW + 'Yes' + Style.RESET_ALL if my_system.reboot_required() else 'No'),
+                    ('Reboot pending', lambda: {True: Fore.YELLOW + 'Yes' + Style.RESET_ALL, False: 'No'}.get(my_system.reboot_required(), 'Unknown')),
                 ]),
                 ('Execution', [
                     # Lambdas: my_app_config may be None, it must only fail when the row is printed

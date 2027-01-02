@@ -1,10 +1,11 @@
-"""Shared pytest configuration: import path, optional system modules and common fixtures."""
+"""Shared pytest configuration: import path, optional system module and common fixtures."""
 
 import importlib
 import os
 import sys
+import time
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
 from typing import Iterator
 
 import pytest
@@ -13,16 +14,16 @@ import pytest
 ROOT_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT_DIR))
 
-# Some modules are only available as distribution packages (python3-apt) or are broken on
-# recent Python versions when installed from PyPI (pyinotify). Stub them when missing so
-# that the pure logic can be tested anywhere.
-for module_name in ('apt', 'pyinotify'):
-    try:
-        importlib.import_module(module_name)
-    except Exception:
-        sys.modules[module_name] = MagicMock()
+# python3-apt is only available as a distribution package. Stub it when missing so that the
+# pure logic can be tested anywhere (not with a mock: since pytest 9, monkeypatch deletes the
+# attribute of a mock when it restores it).
+try:
+    importlib.import_module('apt')
+except Exception:
+    sys.modules['apt'] = SimpleNamespace(Cache=None)
+    sys.modules['apt_pkg'] = SimpleNamespace(config=SimpleNamespace(set=lambda _name, _value: None))
 
-# Imported after the stubs above on purpose
+# Imported after the stub above on purpose
 from src.controllers.lock import Lock  # pylint: disable=wrong-import-position
 
 
@@ -38,3 +39,16 @@ def fixture_lock_dir(tmp_path, monkeypatch) -> Iterator[Path]:
     for lock in held.values():
         os.close(lock['fd'])
     held.clear()
+
+
+@pytest.fixture(name='set_timezone')
+def fixture_set_timezone(monkeypatch) -> Iterator:
+    """Return a function changing the time zone of the host"""
+    def set_timezone(name: str) -> None:
+        monkeypatch.setenv('TZ', name)
+        time.tzset()
+
+    yield set_timezone
+
+    monkeypatch.undo()
+    time.tzset()

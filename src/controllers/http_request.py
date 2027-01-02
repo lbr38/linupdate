@@ -19,7 +19,8 @@ API_PATH = '/api/v3'
 API_REQUIREMENT = 'the reposerver must be Repomanager 6.3.0 or later (API v3)'
 
 class HttpRequestError(LinupdateException):
-    """HTTP error response, with its status code (e.g. 404 for a route that an older reposerver does not provide)"""
+    """HTTP error response, or unexpected one (e.g. maintenance page), with its status code (e.g. 404 for a route that an older
+    reposerver does not provide)"""
     def __init__(self, message: str, status_code: int) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -148,7 +149,7 @@ class HttpRequest:
             self.raise_for_status(response)
 
         if not isinstance(body, dict) or 'data' not in body:
-            raise LinupdateException('unexpected response from ' + url + ', ' + API_REQUIREMENT)
+            raise HttpRequestError('unexpected response from ' + url + ', ' + API_REQUIREMENT, response.status_code)
 
         # Print response message if not quiet
         meta = body.get('meta')

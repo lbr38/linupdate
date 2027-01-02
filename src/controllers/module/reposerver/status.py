@@ -3,8 +3,11 @@
 """Host status and packages information sent to the reposerver."""
 
 # Import libraries
+import calendar
+import time
 from typing import Optional
 from colorama import Fore, Style
+from requests.exceptions import RequestException
 
 # Import classes
 from src.controllers.system import System
@@ -13,11 +16,21 @@ from src.controllers.app.config import Config
 from src.controllers.module.reposerver.config import Config as ReposerverConfig
 from src.controllers.exit import Exit
 from src.controllers.package.package import Package
+from src.controllers.package.history import History
 from src.controllers.http_request import HttpRequest, HttpRequestError, API_PATH
-from src.controllers.linupdate_exception import LinupdateException
+from src.controllers.linupdate_exception import LinupdateException, PartialSendingException
 
 class Status:
     """Send host and packages information to the reposerver."""
+    # Number of packages events sent by each request (the first sending of a host can hold years of history)
+    EVENTS_BATCH = 50
+
+    # Time given to the reposerver to process the packages of a request, in seconds
+    PACKAGES_TIMEOUT = 60
+
+    # HTTP errors that are not about the data sent: host not authenticated, too many requests, reposerver in maintenance...
+    UNAVAILABLE_ERRORS = (401, 403, 429, 502, 503, 504)
+
     # Details of the installed packages sent besides their name and version, when the package manager gives them
     PACKAGE_DETAILS = ('arch', 'source_name', 'source_version', 'maintainer', 'vendor', 'modularity_label')
 
@@ -55,9 +68,10 @@ class Status:
                 'env': self.config_controller.get_environment(),
                 'agent_status': self.app_controller.get_agent_status(),
                 'agent_version': self.app_controller.get_version(),
-                'reboot_required': str(self.system_controller.reboot_required()).lower(), # Convert True/False to 'true'/'false'
                 'uptime': self.system_controller.get_uptime()
             }
+
+            data.update(self.get_reboot_status())
 
             # Host behind a NAT: also send its public IP, either the one set in configuration or the one seen from the Internet
             if self.reposerver_config_controller.get_behind_nat():
@@ -77,33 +91,114 @@ class Status:
             print('\n▪ Sending general informations to ' + Fore.YELLOW + url + Style.RESET_ALL + ':')
 
         except Exception as e:
-            raise LinupdateException('could not build general status data: ' + str(e)) from e
+            raise PartialSendingException('could not build general status data: ' + str(e)) from e
 
         try:
             self.http_request_controller.quiet = False
             self.http_request_controller.put(url + API_PATH + '/hosts/me/status', auth_id, token, data, 5, 10)
         except Exception as e:
-            raise LinupdateException('error while sending general status to reposerver: ' + str(e)) from e
+            exception = LinupdateException if self.is_unavailable(e) else PartialSendingException
+            raise exception('error while sending general status to reposerver: ' + str(e)) from e
 
         del url, auth_id, token, data
 
 
+    def get_reboot_status(self) -> dict:
+        """Return the reboot status to send, nothing if it cannot be checked: the reposerver keeps the last known one"""
+        reboot_required = self.system_controller.reboot_required()
+
+        if reboot_required is None:
+            print(Fore.YELLOW + ' Warning: could not check if a reboot is required, the needs-restarting plugin of dnf may be missing (package dnf-plugins-core, or dnf5-plugins on Fedora 41 and later)' + Style.RESET_ALL)
+            return {}
+
+        # Convert True/False to 'true'/'false'
+        return {'reboot_required': str(reboot_required).lower()}
+
+
+    def send_reboot_status(self) -> None:
+        """Send the reboot status only"""
+        data = self.get_reboot_status()
+
+        if data:
+            print('\n▪ Sending reboot status to ' + Fore.YELLOW + self.reposerver_config_controller.get_url() + Style.RESET_ALL + ':')
+
+            self.http_request_controller.quiet = False
+            self.http_request_controller.put(
+                self.reposerver_config_controller.get_url() + API_PATH + '/hosts/me/status',
+                self.reposerver_config_controller.get_id(),
+                self.reposerver_config_controller.get_token(),
+                data, 5, 10
+            )
+
+
     def send_packages_info(self) -> None:
-        """Send all packages status"""
-        try:
-            # Concurrency with a running linupdate process is handled by the package lock
-            self.package_controller.update_cache()
-
-            # Send all status
-            self.send_packages_history()
-            self.send_available_packages_status()
-            self.send_installed_packages_status()
-        except Exception as e:
-            raise LinupdateException('error while sending packages status to reposerver: ' + str(e)) from e
+        """Send all packages status, after a refresh of the packages lists of the repositories"""
+        self.send_parts({
+            # First: if the reposerver is unavailable, the repositories are not requested for nothing
+            'packages history': self.send_packages_history,
+            'available packages': lambda: self.send_available_packages_status(refresh=True),
+            'installed packages': self.send_installed_packages_status
+        })
 
 
-    def send_available_packages_status(self) -> None:
-        """Send list of available packages"""
+    def send_changes(self) -> None:
+        """Send what may have changed after a transaction of the package manager
+
+        The packages lists of the repositories are not refreshed: they are the ones used by the transaction
+        """
+        self.send_parts({
+            'packages history': self.send_packages_history,
+            'available packages': self.send_available_packages_status,
+            'installed packages': self.send_installed_packages_status,
+            'reboot status': self.send_reboot_status
+        })
+
+
+    def send_parts(self, parts: dict) -> None:
+        """Send informations independent of each other ({name: function}): the failure of one, on the host or because the
+        reposerver refuses it, does not prevent the other ones from being sent
+
+        Raise a PartialSendingException at the end if some have failed, a LinupdateException at once if the reposerver is unavailable
+        """
+        errors = []
+
+        for name, send in parts.items():
+            try:
+                send()
+            except Exception as e:
+                if self.is_unavailable(e):
+                    raise LinupdateException('error while sending packages status to reposerver: ' + str(e)) from e
+
+                print(Fore.RED + ' Error: could not send ' + name + ': ' + str(e) + Style.RESET_ALL)
+                errors.append(name + ': ' + str(e))
+
+        if errors:
+            raise PartialSendingException('error while sending packages status to reposerver: ' + ', '.join(errors))
+
+
+    def is_unavailable(self, error: Exception) -> bool:
+        """Return True if the error of a request to the reposerver is not about the data sent, any other request would fail too"""
+        if isinstance(error, HttpRequestError):
+            # Success code: unexpected response, e.g. the maintenance page of a reverse proxy
+            return error.status_code in self.UNAVAILABLE_ERRORS or error.status_code < 400
+
+        # e.g. connection refused, timeout, invalid certificate
+        return isinstance(error, RequestException)
+
+
+    def send_available_packages_status(self, refresh: bool = False) -> None:
+        """Send list of available packages
+
+        refresh: update the packages lists of the repositories first. A repository in error does not prevent the updates of
+        the other ones from being sent
+        """
+        if refresh:
+            try:
+                # Concurrency with a running linupdate process is handled by the package lock
+                self.package_controller.update_cache()
+            except Exception as e:
+                print(Fore.YELLOW + ' Warning: the available packages may be outdated, ' + str(e) + Style.RESET_ALL)
+
         packages_list = []
 
         # Retrieve URL, ID and token
@@ -114,9 +209,9 @@ class Status:
         print('\n▪ Building available packages list...')
 
         try:
-            # Retrieve available packages
+            # Retrieve available packages, from the packages lists as they are
             # Include package of dist upgrade => True
-            packages = self.package_controller.get_available_packages(True)
+            packages = self.package_controller.get_available_packages(True, True)
 
             if len(packages) > 0:
                 for package in packages:
@@ -158,7 +253,7 @@ class Status:
         print('▪ Sending available packages to ' + Fore.YELLOW + url + Style.RESET_ALL + ':')
 
         self.http_request_controller.quiet = False
-        self.http_request_controller.put(url + API_PATH + '/hosts/me/packages/available', auth_id, token, data, 5, 10)
+        self.http_request_controller.put(url + API_PATH + '/hosts/me/packages/available', auth_id, token, data, 5, self.PACKAGES_TIMEOUT)
 
         del url, auth_id, token, packages, data, packages_list
 
@@ -203,7 +298,7 @@ class Status:
         print('▪ Sending installed packages to ' + Fore.YELLOW + url + Style.RESET_ALL + ':')
 
         self.http_request_controller.quiet = False
-        self.http_request_controller.put(url + API_PATH + '/hosts/me/packages/installed', auth_id, token, data, 5, 10)
+        self.http_request_controller.put(url + API_PATH + '/hosts/me/packages/installed', auth_id, token, data, 5, self.PACKAGES_TIMEOUT)
 
         del url, auth_id, token, packages, data
 
@@ -222,23 +317,7 @@ class Status:
         # whole history if there is no such event
         latest_event = self.get_latest_packages_event(url, auth_id, token)
 
-        try:
-            # Retrieve history Ids or files, the newest first
-            history_entries = self.package_controller.get_history()
-        except Exception as e:
-            raise LinupdateException('error while retrieving history: ' + str(e)) from e
-
-        # If there is no item (would be strange), exit
-        if len(history_entries) == 0:
-            print(' no history found')
-            return
-
-        # Parse history files / Ids, the events are returned the oldest first, the order in which the reposerver must
-        # receive them
-        try:
-            events = self.package_controller.parse_history(history_entries, latest_event)
-        except Exception as e:
-            raise LinupdateException('could not parse packages history: ' + str(e)) from e
+        events = self.get_events_to_send(latest_event)
 
         if len(events) == 0:
             print(' no new history entry to send')
@@ -247,9 +326,68 @@ class Status:
         print('▪ Sending packages events to ' + Fore.YELLOW + url + Style.RESET_ALL + ':')
 
         self.http_request_controller.quiet = False
-        self.http_request_controller.put(url + API_PATH + '/hosts/me/packages/events', auth_id, token, {'events': events}, 5, 10)
 
-        del url, auth_id, token, latest_event, history_entries, events
+        # The oldest first: if a request fails, the next sending starts from its first event
+        for position in range(0, len(events), self.EVENTS_BATCH):
+            data = {'events': events[position:position + self.EVENTS_BATCH]}
+            self.http_request_controller.put(url + API_PATH + '/hosts/me/packages/events', auth_id, token, data, 5, self.PACKAGES_TIMEOUT)
+
+        del url, auth_id, token, latest_event, events
+
+
+    def get_events_to_send(self, latest_event: Optional[dict]) -> list:
+        """Return the events that the reposerver has not received yet, the last one only if no other transaction can have started
+        in the same second without being in the history yet: they must be sent together, the reposerver ignores an event that
+        has the start date and time of an event already received"""
+        begin = time.time()
+        events = self.get_new_events(latest_event)
+
+        if events and self.has_just_started(events[-1], begin):
+            time.sleep(2)
+
+            begin = time.time()
+            events = self.get_new_events(latest_event)
+
+            # One transaction after another: the last one is left for the next sending, there will be one as the package database
+            # has changed since the start of this one (see Sender)
+            if events and self.has_just_started(events[-1], begin):
+                events = events[:-1]
+
+        return events
+
+
+    @staticmethod
+    def has_just_started(event: dict, begin: float) -> bool:
+        """Return True if a transaction has started since the reading of the history has begun, or in the second before (it is
+        recorded a little after its start time)
+
+        The start time is compared modulo a quarter of an hour, as time zones differ by quarters of an hour: apt records the local
+        time, whose time zone may not be the one of this program
+        """
+        start = calendar.timegm(time.strptime(' '.join(History.get_start(event)), '%Y-%m-%d %H:%M:%S'))
+        first_second = int(begin) - 1
+
+        return (start - first_second) % 900 <= int(time.time()) - first_second
+
+
+    def get_new_events(self, latest_event: Optional[dict]) -> list:
+        """Return the events of the packages history more recent than the last one received by the reposerver, the oldest first:
+        the order in which the reposerver must receive them"""
+        try:
+            # Retrieve history Ids or files, the newest first
+            history_entries = self.package_controller.get_history()
+        except Exception as e:
+            raise LinupdateException('error while retrieving history: ' + str(e)) from e
+
+        # If there is no item (would be strange)
+        if len(history_entries) == 0:
+            print(' no history found')
+            return []
+
+        try:
+            return self.package_controller.parse_history(history_entries, latest_event)
+        except Exception as e:
+            raise LinupdateException('could not parse packages history: ' + str(e)) from e
 
 
     def get_latest_packages_event(self, url: str, auth_id: str, token: str) -> Optional[dict]:

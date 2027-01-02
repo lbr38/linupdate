@@ -1,4 +1,4 @@
-"""Unit tests for the flock(2) based inter-process lock."""
+"""Unit tests for the flock(2) based inter-process lock, and for the test of the package managers locks."""
 
 import subprocess
 import sys
@@ -16,7 +16,8 @@ from src.controllers.linupdate_exception import LinupdateException
 HOLDER_SCRIPT = textwrap.dedent('''
     import fcntl, os, sys, time
     fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o640)
-    fcntl.flock(fd, fcntl.LOCK_SH if sys.argv[2] == 'shared' else fcntl.LOCK_EX)
+    lock = fcntl.lockf if sys.argv[2].startswith('posix') else fcntl.flock
+    lock(fd, fcntl.LOCK_SH if sys.argv[2].endswith('shared') else fcntl.LOCK_EX)
     print('locked', flush=True)
     time.sleep(60)
 ''')
@@ -167,3 +168,32 @@ def test_exclusive_only_detects_exclusive_holder(hold_lock) -> None:
     """is_locked(exclusive_only=True) is True when another process holds the lock exclusively"""
     hold_lock('test')
     assert Lock.is_locked('test', exclusive_only=True)
+
+
+def test_posix_lock_held_by_a_package_manager(hold_lock, lock_dir) -> None:
+    """The exclusive POSIX lock of another process (apt, dpkg or rpm transaction) is detected until this process ends"""
+    path = str(lock_dir / 'test.lock')
+    assert not Lock.is_posix_locked(path)
+
+    holder = hold_lock('test', 'posix')
+    assert Lock.is_posix_locked(path)
+
+    # The lock is only tested, it is still held by the other process
+    assert Lock.is_posix_locked(path)
+
+    holder.kill()
+    holder.wait()
+    assert not Lock.is_posix_locked(path)
+
+
+def test_posix_shared_lock_is_not_a_transaction(hold_lock, lock_dir) -> None:
+    """A process only reading the package database holds a shared lock: it only prevents from taking an exclusive one"""
+    path = str(lock_dir / 'test.lock')
+    holder = hold_lock('test', 'posix-shared')
+
+    assert not Lock.is_posix_locked(path)
+    assert Lock.is_posix_locked(path, exclusive_only=False)
+
+    holder.kill()
+    holder.wait()
+    assert not Lock.is_posix_locked(path, exclusive_only=False)

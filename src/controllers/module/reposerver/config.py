@@ -6,6 +6,7 @@
 import ipaddress
 import shutil
 from pathlib import Path
+from typing import Optional
 from urllib.parse import quote
 import yaml
 from colorama import Fore, Style
@@ -27,6 +28,10 @@ class Config:
         self.system_controller = System()
         self.app_config_controller = appConfig()
         self.package_controller = Package()
+
+        # Generate config file if not exist, the HTTP client reads it
+        self.generate_conf()
+
         self.http_request_controller = HttpRequest(self.get_verify_ssl())
 
     def generate_conf(self) -> None:
@@ -58,11 +63,19 @@ class Config:
         return configuration['reposerver']['url']
 
 
-    def set_url(self, url) -> None:
-        """Set reposerver URL"""
+    @staticmethod
+    def check_url(url: str) -> str:
+        """Return the reposerver URL to set, raise an exception if it is not valid (empty: no reposerver)"""
         # Check that url is valid (start with http(s)://)
-        if not url.startswith('http://') and not url.startswith('https://'):
+        if url and not url.startswith('http://') and not url.startswith('https://'):
             raise LinupdateException('reposerver URL must start with http:// or https://')
+
+        return url
+
+
+    def set_url(self, url: str) -> None:
+        """Set reposerver URL"""
+        url = self.check_url(url)
 
         # Get current configuration
         configuration = self.get_conf()
@@ -246,7 +259,22 @@ class Config:
             self.write_conf(configuration)
 
 
-    def register(self, api_key: str, ip: str) -> None:
+    @staticmethod
+    def check_registration(api_key: Optional[str], ip: Optional[str]) -> None:
+        """Raise an exception if the host cannot be registered with this API key and this IP (None if not specified)"""
+        # Check that an API key has been specified
+        if not api_key:
+            raise LinupdateException('you must specify an API key from a Repomanager user account [--register --api-key <api-key>, or LINUPDATE_API_KEY environment variable]')
+
+        # Check that the IP is valid
+        if ip:
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError as e:
+                raise LinupdateException('invalid IP address ' + ip) from e
+
+
+    def register(self, api_key: Optional[str], ip: Optional[str]) -> None:
         """Register to reposerver"""
         # Get Reposerver URL
         url = self.get_url()
@@ -257,19 +285,12 @@ class Config:
 
         print(' Registering to ' + url + ':')
 
-        # Check if API key is not null
-        if api_key == 'null':
-            raise LinupdateException('you must specify an API key from a Repomanager user account [--register --api-key <api-key>]')
+        # Check the API key and the IP
+        self.check_registration(api_key, ip)
 
-        # If no IP has been specified (null), then retrieve the public IP of the host
-        if ip == 'null':
+        # If no IP has been specified, then retrieve the public IP of the host
+        if not ip:
             ip = self.retrieve_public_ip()
-
-        # Check that the IP is valid
-        try:
-            ipaddress.ip_address(ip)
-        except ValueError as e:
-            raise LinupdateException('invalid IP address ' + ip) from e
 
         # Register to server using API key and IP (POST)
         data = {
@@ -337,10 +358,13 @@ class Config:
         # Write config file
         self.write_conf(configuration)
 
-        if value:
-            print(' Retrieving packages configuration from reposerver is ' + Fore.GREEN + 'enabled' + Style.RESET_ALL, end='\n\n')
-        else:
-            print(' Retrieving packages configuration from reposerver is ' + Fore.YELLOW + 'disabled' + Style.RESET_ALL, end='\n\n')
+
+    def get_get_packages_conf_from_reposerver(self) -> bool:
+        """Return True if the configuration update from reposerver is enabled"""
+        # Get current configuration
+        configuration = self.get_conf()
+
+        return configuration['client']['get_packages_conf_from_reposerver']['enabled']
 
 
     def set_get_repos_from_reposerver(self, value: bool) -> None:
@@ -354,10 +378,13 @@ class Config:
         # Write config file
         self.write_conf(configuration)
 
-        if value:
-            print(' Retrieving repositories configuration from reposerver is ' + Fore.GREEN + 'enabled' + Style.RESET_ALL, end='\n\n')
-        else:
-            print(' Retrieving repositories configuration from reposerver is ' + Fore.YELLOW + 'disabled' + Style.RESET_ALL, end='\n\n')
+
+    def get_get_repos_from_reposerver(self) -> bool:
+        """Return True if the repositories configuration update from reposerver is enabled"""
+        # Get current configuration
+        configuration = self.get_conf()
+
+        return configuration['client']['get_repos_from_reposerver']['enabled']
 
 
     def set_remove_existing_repos(self, value: bool) -> None:
@@ -371,10 +398,13 @@ class Config:
         # Write config file
         self.write_conf(configuration)
 
-        if value:
-            print(' Removing existing repositories is ' + Fore.GREEN + 'enabled' + Style.RESET_ALL, end='\n\n')
-        else:
-            print(' Removing existing repositories is ' + Fore.YELLOW + 'disabled' + Style.RESET_ALL, end='\n\n')
+
+    def get_remove_existing_repos(self) -> bool:
+        """Return True if the existing repositories are removed"""
+        # Get current configuration
+        configuration = self.get_conf()
+
+        return configuration['client']['get_repos_from_reposerver']['remove_existing_repos']
 
 
     def get_source_repo_format(self) -> str:
@@ -386,14 +416,21 @@ class Config:
         return configuration['client']['get_repos_from_reposerver']['format']
 
 
-    def set_source_repo_format(self, repo_format: str) -> None:
-        """Set source repo format"""
-        # Get current configuration
-        configuration = self.get_conf()
-
-        # Check if format is valid
+    @staticmethod
+    def check_source_repo_format(repo_format: str) -> str:
+        """Return the source repo format to set, raise an exception if it is not valid"""
         if repo_format not in ['legacy', 'deb822']:
             raise LinupdateException('source repo format must be set to "legacy" or "deb822"')
+
+        return repo_format
+
+
+    def set_source_repo_format(self, repo_format: str) -> None:
+        """Set source repo format"""
+        repo_format = self.check_source_repo_format(repo_format)
+
+        # Get current configuration
+        configuration = self.get_conf()
 
         # Set format
         configuration['client']['get_repos_from_reposerver']['format'] = repo_format
@@ -479,7 +516,7 @@ class Config:
             raise LinupdateException('unexpected profile configuration received from ' + url)
 
         # Packages to exclude (no matter the version, on major version) and services to reload or restart after an update:
-        # each value set on the reposerver replaces the current one, first cleared (empty value = none)
+        # each value set on the reposerver replaces the current one (empty value = none)
         setters = {
             'package_exclude': self.app_config_controller.set_exclusion,
             'package_exclude_major': self.app_config_controller.set_major_exclusion,
@@ -491,10 +528,7 @@ class Config:
             if results.get(key) is None:
                 continue
 
-            setter('None')
-
-            if results[key] != '':
-                setter(results[key])
+            setter(results[key], replace=True)
 
         print('[' + Fore.GREEN + ' OK ' + Style.RESET_ALL + ']')
 
@@ -680,13 +714,16 @@ class Config:
 
             # Write config file
             self.write_conf(configuration)
-
-            if value:
-                print(' Reposerver agent ' + Fore.GREEN + 'enabled' + Style.RESET_ALL, end='\n\n')
-            else:
-                print(' Reposerver agent ' + Fore.YELLOW + 'disabled' + Style.RESET_ALL, end='\n\n')
         except Exception as e:
             raise LinupdateException('could not set agent enable to ' + str(value) + ': ' + str(e)) from e
+
+
+    def get_agent_enable(self) -> bool:
+        """Return True if the agent is enabled"""
+        # Get current configuration
+        configuration = self.get_conf()
+
+        return configuration['agent']['enabled']
 
 
     def set_agent_listen(self, value: bool) -> None:
@@ -700,13 +737,16 @@ class Config:
 
             # Write config file
             self.write_conf(configuration)
-
-            if value:
-                print(' Agent listening ' + Fore.GREEN + 'enabled' + Style.RESET_ALL, end='\n\n')
-            else:
-                print(' Agent listening ' + Fore.YELLOW + 'disabled' + Style.RESET_ALL, end='\n\n')
         except Exception as e:
             raise LinupdateException('could not set agent listening enable to ' + str(value) + ': ' + str(e)) from e
+
+
+    def get_agent_listen(self) -> bool:
+        """Return True if the agent listening is enabled"""
+        # Get current configuration
+        configuration = self.get_conf()
+
+        return configuration['agent']['listen']['enabled']
 
 
     def get_verify_ssl(self) -> bool:
@@ -727,6 +767,9 @@ class Config:
         # Write in client section
         configuration['client']['verify_ssl'] = verify_ssl
         self.write_conf(configuration)
+
+        # The next requests follow the new setting
+        self.http_request_controller = HttpRequest(verify_ssl)
 
 
     def get_behind_nat(self) -> bool:
@@ -761,13 +804,23 @@ class Config:
         return configuration['client']['nat']['public_ip']
 
 
+    @staticmethod
+    def check_public_ip(ip: str) -> str:
+        """Return the public IP to set, raise an exception if it is not valid. Empty or 'auto' to retrieve it automatically"""
+        if ip in ('', 'auto'):
+            return ''
+
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError as e:
+            raise LinupdateException('invalid IP address ' + ip) from e
+
+        return ip
+
+
     def set_public_ip(self, ip: str) -> None:
         """Set the public IP of a host behind a NAT, an empty value means it is retrieved automatically"""
-        if ip != '':
-            try:
-                ipaddress.ip_address(ip)
-            except ValueError as e:
-                raise LinupdateException('invalid IP address ' + ip) from e
+        ip = self.check_public_ip(ip)
 
         configuration = self.get_conf()
 

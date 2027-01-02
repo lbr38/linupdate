@@ -6,6 +6,52 @@ The section of the current version is used by the CI as the GitHub release notes
 (see .github/scripts/generate-changelog.sh). Format: "**Section**" lines followed by "- item" lines.
 -->
 
+## 3.19.0
+
+**Command line options**
+
+- New `--reset` option to restore the default value of configuration options (e.g. `--reset hostname,exclude`)
+- Several configuration options can now be passed in the same command, and an option taking a list can be passed several times
+- The API key can now be set in the `LINUPDATE_API_KEY` environment variable instead of `--api-key`
+- `--keep-oldconf false` now replaces the configuration files with the ones of the packages (Debian based systems)
+
+**Commands that may have to be changed in scripts**
+
+- A configuration option and an update option (e.g. `--exclude nginx --dry-run`) are now refused in the same command
+- The options taking `true` or `false` now refuse any other value (e.g. `yes`), which was read as `false`. Without value, they all print the current one
+- A short option must now be separated from its value (`-p web` instead of `-pweb`)
+- `--memory-limit` now refuses invalid values (e.g. `512Mo`), which removed the limit: set it again on the hosts configured this way
+- The spaces in a list are now ignored: `--exclude "nginx, php"` did not exclude `php`, run it again on the hosts configured this way
+- `--show-config` now masks the token of the reposerver. The previous logs (`/var/log/linupdate`) may still contain it
+
+**Packages update**
+
+- Fedora 41 and later: fixed the search of the updates, which only found one package
+- Red Hat based systems: the updates found are now the same as with `dnf update`
+- Red Hat Enterprise Linux 8 and its derivatives: fixed the rpm database being unusable after linupdate had been interrupted
+- linupdate now waits for the other package commands (10 minutes at most) instead of failing or waiting forever, and no longer makes them fail
+- Fixed the updates wrongly flagged, or not flagged, as security updates
+- An update now goes on when its messages cannot be printed or logged (e.g. full disk, closed console)
+- Debian based systems: an update requested by the reposerver no longer fails when a configuration file has been modified
+
+**Reposerver module**
+
+- Repomanager 6.6.0 or later is recommended (accurate packages list) but not required
+- Stopping the service or rebooting the host no longer interrupts the update of a package: it is finished first (15 minutes at most)
+- The packages changes are now detected whatever the tool used (e.g. `dpkg`, `rpm`)
+- Fedora 41 and later: fixed the agent not starting
+- A repository in error, a full disk or a dnf command waiting for an answer no longer prevents the agent from sending its information
+- Fixed missing, duplicated or wrong entries in the packages history
+- Red Hat based systems: a required reboot is now detected without `yum-utils`
+- The connection settings changed while the agent is running are now applied without restarting the service
+- Fixed `--mod-configure reposerver` failing when the module had never been enabled
+
+**Other changes**
+
+- The service is now started again automatically after a failure
+- Red Hat Enterprise Linux 8 and its derivatives: fixed linupdate not starting (`No module named 'dataclasses'`)
+- Fixed the value `null` being ignored: `--update null` updated all the packages
+
 ## 3.18.0
 
 **Reposerver module**

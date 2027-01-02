@@ -22,8 +22,8 @@ def held_lock_mode() -> str:
     ('parse_history', (['2', '1'], {'date': '2026-12-01', 'time': '10:15:30'})),
 ])
 def test_package_history_is_read_under_the_shared_lock(method, args) -> None:
-    """The history is read under the shared lock, as the other package queries: with dnf, one command per history
-    entry, which would make the commands of an update running meanwhile wait for each of them"""
+    """The history is read under the shared lock, as the other package queries: with dnf, its commands would make those of an
+    update running meanwhile wait"""
     controller = Package.__new__(Package)
     controller.my_package_manager_controller = MagicMock()
     modes = []

@@ -147,6 +147,14 @@ def test_dnf_get_exclusion(dnf, content, expected) -> None:
     assert dnf.get_exclusion() == expected
 
 
+def test_dnf_get_exclusion_duplicate_options(dnf) -> None:
+    """An option or a section set twice in dnf.conf is accepted by dnf, which uses the last value"""
+    with open(dnf.dnf_conf_file, 'w', encoding='utf-8') as file:
+        file.write('[main]\ninstallonly_limit=3\nexclude=nginx\ninstallonly_limit=2\n[main]\nexclude=kernel*\n')
+
+    assert dnf.get_exclusion() == ['kernel*']
+
+
 def test_dnf_get_exclusion_without_dnf_conf(dnf) -> None:
     """A missing dnf.conf means no exclusion"""
     assert not dnf.get_exclusion()

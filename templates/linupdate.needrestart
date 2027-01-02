@@ -1,0 +1,8 @@
+#!/bin/sh
+
+# Run by needrestart instead of 'systemctl restart linupdate' (e.g. when a library used by the service has been updated).
+# The service may be updating packages, and this restart is often part of the update itself: it would be interrupted.
+# The service restarts itself once it has finished.
+
+mkdir -p /opt/linupdate/tmp
+touch /opt/linupdate/tmp/restart-needed

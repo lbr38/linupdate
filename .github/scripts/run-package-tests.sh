@@ -195,7 +195,7 @@ test_upgrade() {
     wait_for 30 "linupdate service restarted by the upgrade" service_restarted_since "$INVOCATION_BEFORE_UPGRADE"
     assert_service_running
 
-    for option in CPUQuota CPUWeight MemoryMax OOMScoreAdjust; do
+    for option in CPUQuota CPUWeight MemoryMax OOMScoreAdjust Restart RestartSec ExecStop TimeoutStopSec; do
         grep -q "^${option}=" "$SERVICE_UNIT" || fail "${option} missing in ${SERVICE_UNIT}"
     done
 
@@ -221,6 +221,10 @@ test_memory_limit() {
     linupdate --memory-limit 512M
     assert_service_property MemoryMax 536870912
     linupdate --memory-limit | grep -qF 512M || fail "--memory-limit does not print 512M"
+
+    # A value that systemd does not understand would remove the limit
+    expect_fail "Memory limit must be a number of bytes" --memory-limit 512Mo
+    assert_service_property MemoryMax 536870912
 }
 
 test_oom_score() {
@@ -229,13 +233,14 @@ test_oom_score() {
     linupdate --oom-score | grep -qF 300 || fail "--oom-score does not print 300"
 }
 
-# The service restarts itself when a restart is requested (e.g. after linupdate has been updated by the agent)
+# The service restarts itself when a restart is requested: linupdate has been updated by the agent, or a library of the service has
+# been updated (needrestart then runs this script instead of restarting the service, which may be updating packages)
 test_restart_request() {
     local invocation
     local main_pid
     invocation=$(service_invocation)
 
-    touch /opt/linupdate/tmp/restart-needed
+    /etc/needrestart/restart.d/linupdate.service
 
     wait_for 60 "linupdate service restarted itself" service_restarted_since "$invocation"
     [ ! -f /opt/linupdate/tmp/restart-needed ] || fail "/opt/linupdate/tmp/restart-needed has not been removed"
@@ -244,6 +249,14 @@ test_restart_request() {
     main_pid=$(service_property MainPID)
     [ "$(cat "/proc/${main_pid}/oom_score_adj")" = "300" ] || fail "OOM score of the restarted service is not 300"
     echo "Assertion OK: OOM score applied to the restarted service"
+}
+
+test_reset_tuning() {
+    linupdate --reset cpu-priority,memory-limit,oom-score
+    assert_service_property CPUWeight 100
+    assert_service_property CPUQuotaPerSecUSec 1s
+    assert_service_property MemoryMax 1073741824
+    assert_service_property OOMScoreAdjust 500
 }
 
 # The service starts the reposerver agent, which connects to the reposerver
@@ -277,7 +290,6 @@ test_uninstall() {
 
     if [ "$OS_FAMILY" = "debian" ]; then
         apt-get remove -y linupdate
-        # dpkg forgets the package once removed (no conffiles), dpkg-query then fails
         if dpkg-query -W -f '${Status}' linupdate 2> /dev/null | grep -q "ok installed"; then
             fail "linupdate package is still installed"
         fi
@@ -286,6 +298,8 @@ test_uninstall() {
         if rpm -q linupdate; then
             fail "linupdate package is still installed"
         fi
+        # Kept until the purge with deb packages
+        [ ! -e /etc/needrestart ] || fail "/etc/needrestart is still present after the package removal"
     fi
 
     [ ! -e /opt/linupdate/linupdate.py ] || fail "/opt/linupdate/linupdate.py still exists"
@@ -314,6 +328,7 @@ test_uninstall() {
         apt-get purge -y linupdate
         [ ! -e /etc/linupdate ] || fail "/etc/linupdate is still present after the package purge"
         [ ! -e /var/log/linupdate ] || fail "/var/log/linupdate is still present after the package purge"
+        [ ! -e /etc/needrestart ] || fail "/etc/needrestart is still present after the package purge"
         echo "Assertion OK: configuration and logs removed by the purge"
     fi
 }
@@ -333,6 +348,8 @@ run_test "service memory limit" test_memory_limit
 run_test "service OOM score" test_oom_score
 
 run_test "service restart request" test_restart_request
+
+run_test "reset the service settings" test_reset_tuning
 
 run_test "reposerver agent" test_reposerver_agent
 

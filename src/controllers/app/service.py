@@ -7,6 +7,7 @@ import subprocess
 import signal
 import sys
 import importlib
+import re
 import time
 import configparser
 from pathlib import Path
@@ -16,9 +17,13 @@ from colorama import Fore, Style
 
 # Import classes
 from src.controllers.app.config import Config
+from src.controllers.app.service_stop import ServiceStop
 from src.controllers.module.module import Module
 from src.controllers.lock import Lock
 from src.controllers.linupdate_exception import LinupdateException
+
+# Memory limit as read by systemd, which ignores any other value (there is then no limit at all): bytes with an optional suffix, or infinity
+MEMORY_LIMIT_REGEX = re.compile(r'infinity|(?=.*[1-9])\d+(\.\d+)? *[BKMGTPE]?')
 
 class Service:
     """linupdate service: supervise module agents and tune the systemd unit."""
@@ -185,6 +190,9 @@ class Service:
 
         except Exception as e:
             print('[linupdate] General error: ' + str(e))
+
+            # systemd stops the agents at once when this process fails (e.g. configuration file that is not valid anymore)
+            ServiceStop.wait_for_update()
             sys.exit(1)
 
 
@@ -274,6 +282,11 @@ class Service:
 
         This function is called when the service receives a SIGTERM or SIGINT signal
         """
+        # The module agents receive it from systemd, then from the service: a second signal would interrupt their end, with an error
+        # in the log and temporary files left
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+
         print('Linupdate service received signal ' + str(sig) + '. Stopping all child processes...')
 
         try:
@@ -309,10 +322,18 @@ class Service:
             raise LinupdateException('Could not get CPU priority: ' + str(e)) from e
 
 
-    def set_cpu_priority(self, priority: str) -> None:
-        """Set systemd service CPU priority"""
+    @staticmethod
+    def check_cpu_priority(priority: str) -> str:
+        """Return the CPU priority to set, raise an exception if it is not valid"""
         if priority not in ['low', 'medium', 'high']:
             raise LinupdateException('Priority must be low, medium or high')
+
+        return priority
+
+
+    def set_cpu_priority(self, priority: str) -> None:
+        """Set systemd service CPU priority"""
+        priority = self.check_cpu_priority(priority)
 
         try:
             config = configparser.ConfigParser(interpolation=None)
@@ -371,10 +392,18 @@ class Service:
             raise LinupdateException('Could not get memory limit: ' + str(e)) from e
 
 
+    @staticmethod
+    def check_memory_limit(limit: str) -> str:
+        """Return the memory limit to set, raise an exception if systemd would ignore it"""
+        if not MEMORY_LIMIT_REGEX.fullmatch(limit):
+            raise LinupdateException('Memory limit must be a number of bytes, with an optional K, M, G or T suffix (e.g. 512M), or infinity')
+
+        return limit
+
+
     def set_memory_limit(self, limit: str) -> None:
         """Set systemd service memory limit"""
-        if not limit:
-            raise LinupdateException('Memory limit must be specified')
+        limit = self.check_memory_limit(limit)
 
         try:
             config = configparser.ConfigParser()
@@ -415,10 +444,25 @@ class Service:
             raise LinupdateException('Could not get OOM score: ' + str(e)) from e
 
 
+    @staticmethod
+    def check_oom_score(score) -> int:
+        """Return the OOM score to set, raise an exception if it is not valid"""
+        error = 'OOM score must be between -1000 and 1000'
+
+        try:
+            score = int(score)
+        except (TypeError, ValueError) as e:
+            raise LinupdateException(error) from e
+
+        if score < -1000 or score > 1000:
+            raise LinupdateException(error)
+
+        return score
+
+
     def set_oom_score(self, score: int) -> None:
         """Set systemd service OOM score"""
-        if int(score) < -1000 or int(score) > 1000:
-            raise LinupdateException('OOM score must be between -1000 and 1000')
+        score = self.check_oom_score(score)
 
         try:
             config = configparser.ConfigParser()

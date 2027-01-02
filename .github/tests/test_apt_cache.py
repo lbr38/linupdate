@@ -8,6 +8,7 @@ from typing import Callable, Iterator
 import pytest
 
 from src.controllers.linupdate_exception import LinupdateException
+from src.controllers.lock import Lock
 from src.controllers.package import apt as apt_module
 from src.controllers.package.apt import Apt
 
@@ -32,31 +33,30 @@ INDEXES = {REPO_FILE: FakeIndex(REPO_URL + '/')}
 
 class FakeVersion:
     """Minimal apt.package.Version"""
-    def __init__(self, version, package_files=()) -> None:
+    def __init__(self, version, package_files=(), **origin) -> None:
         self.version = version
-        self.origins = []
+        self.origins = [SimpleNamespace(**origin)] if origin else []
         self._cand = SimpleNamespace(file_list=[(package_file, 0) for package_file in package_files])
 
+    def __lt__(self, other) -> bool:
+        return self.version < other.version
 
-class FakeInstalledVersion(FakeVersion):
-    """apt.package.Version of an installed package, with its architecture, source package and record (dpkg status)"""
-    def __init__(self, version, arch, source_name, source_version, record) -> None:
-        super().__init__(version, [STATUS_FILE])
-        self.architecture = arch
-        self.source_name = source_name
-        self.source_version = source_version
-        self.record = record
+
+class FakeVersions(dict):
+    """Minimal apt.package.VersionList: versions by number, iterated as a list"""
+    def __iter__(self) -> Iterator[FakeVersion]:
+        return iter(self.values())
 
 
 class FakePackage:
     """Minimal apt.package.Package"""
-    def __init__(self, name, installed=None, candidate=None) -> None:
+    def __init__(self, name, installed=None, candidate=None, others=()) -> None:
         self.name = name
         self.installed = installed
         self.candidate = candidate
         self.is_installed = installed is not None
         self.is_upgradable = installed is not None and candidate is not None and installed.version != candidate.version
-        self.versions = {version.version: version for version in (installed, candidate) if version}
+        self.versions = FakeVersions({version.version: version for version in (installed, candidate, *others) if version})
 
 
 class FakeCache:
@@ -102,6 +102,10 @@ class FakeCommands:
         self.calls.append(command)
         returncode, stdout, stderr = self.results.get(' '.join(command), (0, '', ''))
         return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr=stderr)
+
+
+# Real method, replaced in the tests (see below)
+wait_for_dpkg_lock = Apt.wait_for_dpkg_lock
 
 
 @pytest.fixture(autouse=True)
@@ -213,16 +217,24 @@ def test_source_repository_of_a_package_version(use_cache) -> None:
     assert apt.get_source_repository('unknown', '1.0') == 'Unknown'
 
 
-def test_installed_packages_with_their_details(use_cache) -> None:
-    """Installed packages only, sorted by name: name and version as before, then architecture, source package and maintainer"""
-    cache = use_cache(FakeCache([
-        FakePackage('libc6:i386', installed=FakeInstalledVersion(
-            '2.36-9+deb12u10', 'i386', 'glibc', '2.36-9+deb12u10', {'Maintainer': 'GNU Libc Maintainers <debian-glibc@lists.debian.org>'})),
-        FakePackage('bind9-libs', installed=FakeInstalledVersion(
-            '1:9.18.33-1~deb12u2', 'amd64', 'bind9', '1:9.18.33-1~deb12u2', {'Maintainer': 'Debian DNS Team <team+dns@tracker.debian.org>'})),
-        FakePackage('cowsay', candidate=FakeVersion('3.0', [REPO_FILE])),
-        FakePackage('local-tool', installed=FakeInstalledVersion('1.0+b1', 'all', 'local-tool-src', '1.0', {})),
-    ]))
+# Command reading the dpkg database, and its output: values separated by tabs
+DPKG_QUERY = (
+    'dpkg-query -W --showformat ${db:Status-Status}\\t${Package}\\t${Architecture}\\t${Version}\\t${source:Package}\\t${source:Version}'
+    '\\t${Maintainer}\\n'
+)
+DPKG_DATABASE = """installed\tlibc6\ti386\t2.36-9+deb12u10\tglibc\t2.36-9+deb12u10\tGNU Libc Maintainers <debian-glibc@lists.debian.org>
+installed\tbind9-libs\tamd64\t1:9.18.33-1~deb12u2\tbind9\t1:9.18.33-1~deb12u2\tDebian DNS Team <team+dns@tracker.debian.org>
+config-files\tpurge-me\tamd64\t1.0\tpurge-me\t1.0\tNobody <nobody@example.com>
+not-installed\tcowsay\tall\t\tcowsay\t\t
+installed\tlocal-tool\tall\t1.0+b1\tlocal-tool-src\t1.0\t
+"""
+
+
+def test_installed_packages_with_their_details(commands) -> None:
+    """Installed packages only, sorted by name: name (with the architecture if it is a foreign one) and version, then
+    architecture, source package and maintainer"""
+    commands.results[DPKG_QUERY] = (0, DPKG_DATABASE, '')
+    commands.results['dpkg --print-architecture'] = (0, 'amd64\n', '')
 
     assert Apt().get_installed_packages() == [
         {'name': 'bind9-libs', 'version': '1:9.18.33-1~deb12u2', 'arch': 'amd64', 'source_name': 'bind9',
@@ -231,14 +243,102 @@ def test_installed_packages_with_their_details(use_cache) -> None:
          'source_version': '2.36-9+deb12u10', 'maintainer': 'GNU Libc Maintainers <debian-glibc@lists.debian.org>'},
         {'name': 'local-tool', 'version': '1.0+b1', 'arch': 'all', 'source_name': 'local-tool-src', 'source_version': '1.0', 'maintainer': ''},
     ]
-    assert cache.closed
 
 
-def test_installed_package_without_readable_details(use_cache) -> None:
-    """Never blocking: a package whose details cannot be read is listed with its name and version only, as before"""
-    use_cache(FakeCache([FakePackage('nginx', installed=FakeVersion('1.0', [STATUS_FILE]))]))
+@pytest.mark.parametrize('status', ['installed', 'half-configured', 'half-installed', 'unpacked', 'triggers-awaited', 'triggers-pending'])
+def test_installed_packages_in_an_intermediate_state(commands, status) -> None:
+    """A package whose installation has failed (e.g. error of its postinst script) is on the host: it is listed"""
+    commands.results[DPKG_QUERY] = (0, status + '\tnginx\tall\t1.0\tnginx\t1.0\tNginx <nginx@example.com>\n', '')
+    commands.results['dpkg --print-architecture'] = (0, 'amd64\n', '')
 
-    assert Apt().get_installed_packages() == [{'name': 'nginx', 'version': '1.0'}]
+    assert [(package['name'], package['version']) for package in Apt().get_installed_packages()] == [('nginx', '1.0')]
+
+
+@pytest.mark.parametrize('result, message', [
+    ((2, '', 'dpkg-query: error: failed to open package info file\n'), 'failed to open package info file'),
+    ((2, DPKG_DATABASE, 'dpkg-query: error: parsing file /var/lib/dpkg/status\n'), 'parsing file'),
+    ((0, '', ''), 'no package found')
+], ids=['error', 'partial', 'empty'])
+def test_installed_packages_error(commands, result, message) -> None:
+    """An empty or partial inventory is never returned: the packages missing would be seen as removed"""
+    commands.results[DPKG_QUERY] = result
+    commands.results['dpkg --print-architecture'] = (0, 'amd64\n', '')
+
+    with pytest.raises(LinupdateException, match='could not get installed packages: .*' + message):
+        Apt().get_installed_packages()
+
+
+def test_native_architecture_error(commands) -> None:
+    """Without the architecture of the host, the packages cannot be named"""
+    commands.results['dpkg --print-architecture'] = (1, '', 'error\n')
+
+    with pytest.raises(LinupdateException, match='could not get the architecture of the host: error'):
+        Apt().get_native_architecture()
+
+
+# Origins of the versions of a package (see 'apt-cache policy')
+SECURITY = {'archive': 'stable-security', 'label': 'Debian-Security', 'origin': 'Debian', 'site': 'deb.debian.org'}
+UPDATES = {'archive': 'stable-updates', 'label': 'Debian', 'origin': 'Debian', 'site': 'deb.debian.org'}
+
+
+@pytest.mark.parametrize('installed, candidate, others, expected', [
+    ('1.0', ('1.1', SECURITY), [], True),
+    ('1.0', ('1.1', UPDATES), [], False),
+    # The security fix is followed by a bug fix published in another repository
+    ('1.0', ('1.2', UPDATES), [('1.1', SECURITY)], True),
+    # The security fix is already installed, or older
+    ('1.1', ('1.2', UPDATES), [('1.1', SECURITY)], False),
+    ('1.1', ('1.2', UPDATES), [('1.0', SECURITY)], False),
+    # More recent than the candidate (e.g. pinned package): it is not installed by the update
+    ('1.0', ('1.1', UPDATES), [('1.2', SECURITY)], False),
+])
+def test_security_update(installed, candidate, others, expected) -> None:
+    """The update of a package is a security one if a version from a security repository is newer than the installed one, up to
+    the candidate"""
+    package = FakePackage(
+        'nginx', installed=FakeVersion(installed), candidate=FakeVersion(candidate[0], **candidate[1]),
+        others=[FakeVersion(version, **origin) for version, origin in others if version != installed]
+    )
+
+    assert Apt().is_security_update(package) is expected
+
+
+def test_binary_cache_of_apt_not_used(monkeypatch) -> None:
+    """The binary cache of apt can be outdated after two transactions following each other: it is not read"""
+    options = []
+    monkeypatch.setattr(apt_module.apt_pkg, 'config', SimpleNamespace(set=lambda name, value: options.append((name, value))))
+
+    Apt()
+
+    assert options == [('Dir::Cache::pkgcache', '')]
+
+
+def test_wait_for_dpkg_lock(monkeypatch) -> None:
+    """The locks are tested until all of them are released, they are never taken: an apt command started at the same time
+    would fail"""
+    locked = ['/var/lib/dpkg/lock-frontend', '/var/lib/apt/lists/lock']
+    waits = []
+    monkeypatch.setattr(Lock, 'is_posix_locked', lambda path: path in locked)
+
+    def sleep(_delay) -> None:
+        waits.append(list(locked))
+        locked.pop()
+
+    monkeypatch.setattr(apt_module, 'time', SimpleNamespace(time=lambda: 0, sleep=sleep))
+
+    wait_for_dpkg_lock(Apt())
+
+    assert waits == [['/var/lib/dpkg/lock-frontend', '/var/lib/apt/lists/lock'], ['/var/lib/dpkg/lock-frontend']]
+
+
+def test_wait_for_dpkg_lock_timeout(monkeypatch) -> None:
+    """Error if the locks are not released in time"""
+    clock = iter(range(0, 1000, 30))
+    monkeypatch.setattr(Lock, 'is_posix_locked', lambda _path: True)
+    monkeypatch.setattr(apt_module, 'time', SimpleNamespace(time=lambda: next(clock), sleep=lambda _delay: None))
+
+    with pytest.raises(LinupdateException, match='Could not acquire dpkg lock within 60 seconds'):
+        wait_for_dpkg_lock(Apt())
 
 
 def test_available_packages_lists_upgraded_packages_only(use_cache) -> None:
@@ -281,6 +381,17 @@ def test_update_cache_is_quiet_without_warning(commands, capsys) -> None:
 
     assert commands.calls == [['apt-get', 'update']]
     assert capsys.readouterr().out == ''
+
+
+def test_update_cache_message_that_is_not_utf8(monkeypatch, capsys) -> None:
+    """The messages of apt contain the names of the repositories: they are printed whatever their encoding"""
+    run = subprocess.run
+    command = ['sh', '-c', r"printf 'W: D\351p\364t\n' >&2"]
+    monkeypatch.setattr(apt_module.subprocess, 'run', lambda _command, **options: run(command, **options)) # pylint: disable=subprocess-run-check
+
+    Apt().update_cache()
+
+    assert 'W: D\ufffdp\ufffdt' in capsys.readouterr().out
 
 
 def test_update_cache_fails_on_error(commands) -> None:

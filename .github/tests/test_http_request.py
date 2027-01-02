@@ -79,9 +79,11 @@ def test_response_without_data_requires_api_v3(response) -> None:
     (make_response(404, {'title': 'Not found', 'status': 404, 'detail': 'No matching route', 'code': 'not_found'}), 404),
     (make_response(404, text='<html>Not Found</html>'), 404),
     (make_response(502, text='<html>Bad Gateway</html>'), 502),
-], ids=['problem-detail', 'route-unknown', 'not-found-without-problem-details', 'without-problem-details'])
+    (make_response(200, text='<html>Maintenance</html>'), 200),
+], ids=['problem-detail', 'route-unknown', 'not-found-without-problem-details', 'without-problem-details', 'unexpected-response'])
 def test_errors_have_their_status_code(response, status_code) -> None:
-    """The HTTP errors have their status code, e.g. to recognize a route that an older reposerver does not provide"""
+    """The errors have the status code of the response, e.g. to recognize a route that an older reposerver does not provide, or the
+    maintenance page of a reverse proxy"""
     with pytest.raises(HttpRequestError) as error:
         HttpRequest().request_parse_result(response)
 

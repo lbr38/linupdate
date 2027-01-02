@@ -38,11 +38,13 @@ jobs:
           cp ${GITHUB_WORKSPACE}/version /tmp/linupdate-build/opt/linupdate/version
           mkdir -p /tmp/linupdate-build/usr/share/bash-completion/completions
           cp ${GITHUB_WORKSPACE}/templates/linupdate.bash-completion /tmp/linupdate-build/usr/share/bash-completion/completions/linupdate
+          install -D -m 0755 ${GITHUB_WORKSPACE}/templates/linupdate.needrestart /tmp/linupdate-build/etc/needrestart/restart.d/linupdate.service
 
       - name: Copy control file
         run: |
           cp ${GITHUB_WORKSPACE}/.github/workflows/packaging/deb/control /tmp/linupdate-build/DEBIAN/control
           sed -i "s/__VERSION__/${{ env.VERSION }}/g" /tmp/linupdate-build/DEBIAN/control
+          cp ${GITHUB_WORKSPACE}/.github/workflows/packaging/deb/conffiles /tmp/linupdate-build/DEBIAN/conffiles
 
       - name: Copy maintainer scripts
         run: |

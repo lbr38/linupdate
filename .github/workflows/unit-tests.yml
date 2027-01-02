@@ -10,7 +10,7 @@ jobs:
     name: Run unit tests
     runs-on: ubuntu-latest
     container:
-      # Python modules are installed from the distribution, as with the deb package (python3-apt, python3-pyinotify...)
+      # Python modules are installed from the distribution, as with the deb package (python3-apt...)
       image: debian:trixie
       options: --user root
     steps:
@@ -20,7 +20,7 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update -y
-          apt-get install -y python3-pytest python3-apt python3-pyinotify python3-tabulate python3-colorama python3-dateutil python3-yaml python3-simplejson python3-distro python3-requests python3-websocket python3-psutil python3-rich
+          apt-get install -y python3-pytest python3-apt python3-tabulate python3-colorama python3-dateutil python3-yaml python3-simplejson python3-distro python3-requests python3-websocket python3-psutil python3-rich
 
       - name: Run unit tests
         run: python3 -m pytest .github/tests -v
@@ -43,7 +43,7 @@ jobs:
       # pytest 7.0 is the last version supporting Python 3.6
       - name: Install dependencies
         run: |
-          dnf install -y python3-pip python3-tabulate python3-colorama python3-dateutil python3-yaml python3-simplejson python3-distro python3-requests python3-inotify python3-websocket-client python3-psutil python3-rich
+          dnf install -y python3-pip python3-tabulate python3-colorama python3-dateutil python3-yaml python3-simplejson python3-distro python3-requests python3-websocket-client python3-psutil python3-rich
           pip3 install pytest==7.0.1
 
       - name: Print Python version

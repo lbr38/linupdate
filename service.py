@@ -8,6 +8,16 @@ import sys
 
 # Import classes
 from src.controllers.app.service import Service
+from src.controllers.app.service_stop import ServiceStop
+from src.controllers.logging import ignore_output_errors, replace_unprintable_characters
+
+replace_unprintable_characters()
+ignore_output_errors()
+
+# Run by systemd before stopping the service
+if sys.argv[1:] == ['wait-for-update']:
+    ServiceStop.wait_for_update()
+    sys.exit(0)
 
 # Instantiate Service class
 my_service = Service()

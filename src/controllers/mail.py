@@ -43,8 +43,8 @@ class Mail():
 
             # If attachment is set, then clean it from ANSI escape codes
             if attachment:
-                # Read attachment content
-                with open(attachment, 'r', encoding='utf-8') as f:
+                # Read attachment content: the report must be sent even if the log is damaged (e.g. cut by a full disk)
+                with open(attachment, 'r', encoding='utf-8', errors='replace') as f:
                     # Remove ANSI escape codes
                     attach_content = Utils().remove_ansi(f.read())
 

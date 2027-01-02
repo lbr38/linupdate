@@ -23,10 +23,14 @@ Requires: python3-dateutil
 Requires: python3-simplejson
 Requires: python3-distro
 Requires: python3-requests
-Requires: python3-inotify
 Requires: python3-websocket-client
 Requires: python3-psutil
 Requires: python3-rich
+# needs-restarting plugin of dnf, telling if a reboot is required
+Recommends: (dnf5-plugins if dnf5 else dnf-plugins-core)
+# Modules needed by python3-rich with Python 3.6 (EL8), its EPEL package does not require them
+Recommends: (python3-dataclasses if platform-python < 3.7)
+Recommends: (python3-typing-extensions if platform-python < 3.7)
 
 %description
 Linupdate 3 (python version) - Packages updater and Repomanager client side agent
@@ -73,6 +77,7 @@ cp -r /opt/linupdate $RPM_BUILD_ROOT/opt/
 cp -r /etc/linupdate $RPM_BUILD_ROOT/etc/
 cp /lib/systemd/system/linupdate.service $RPM_BUILD_ROOT/lib/systemd/system/linupdate.service
 install -D -m 0644 /opt/linupdate/templates/linupdate.bash-completion $RPM_BUILD_ROOT/usr/share/bash-completion/completions/linupdate
+install -D -m 0755 /opt/linupdate/templates/linupdate.needrestart $RPM_BUILD_ROOT/etc/needrestart/restart.d/linupdate.service
 
 %post
 SERVICE="/opt/linupdate/service.py"
@@ -120,6 +125,13 @@ if [ -f "/usr/bin/systemctl" ] && [ -d "/run/systemd/system" ];then
     then
         \cp /opt/linupdate/templates/linupdate.systemd.template /lib/systemd/system/linupdate.service
     fi
+
+    # Add the options missing in the unit file of linupdate < 3.19.0, the values of the other ones may have been customized
+    for option in "RestartSec=60" "Restart=on-failure" "TimeoutStopSec=900" "ExecStop=-/opt/linupdate/service.py wait-for-update"; do
+        if ! grep -q "^${option%=*}[ =]" /lib/systemd/system/linupdate.service;then
+            sed -i "/^ExecStart[ =]/a ${option}" /lib/systemd/system/linupdate.service
+        fi
+    done
 
     chmod 550 "$SERVICE"
     chown root:root "$SERVICE"
@@ -196,6 +208,10 @@ exit 0
 /etc/linupdate/
 /lib/systemd/system/linupdate.service %config(noreplace)
 /usr/share/bash-completion/completions/linupdate
+# Directories shared with the needrestart package, which may not be installed
+%dir /etc/needrestart/
+%dir /etc/needrestart/restart.d/
+/etc/needrestart/restart.d/linupdate.service %config(noreplace)
 
 # Entry of the current version generated and appended by the CI from CHANGELOG.md (.github/scripts/generate-changelog.sh)
 %changelog
