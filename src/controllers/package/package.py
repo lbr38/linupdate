@@ -6,6 +6,7 @@
 
 # Import libraries
 import fnmatch
+import os
 import re
 from pathlib import Path
 from typing import Optional
@@ -19,7 +20,7 @@ from src.controllers.exit import Exit
 from src.controllers.app.utils import Utils
 from src.controllers.status import update_status
 from src.controllers.lock import Lock
-from src.controllers.linupdate_exception import LinupdateException
+from src.controllers.linupdate_exception import LinupdateException, ServiceStopException
 
 class Package:
     """Run package updates with the system package manager (apt or dnf)."""
@@ -166,13 +167,16 @@ class Package:
             raise LinupdateException('error while getting installed packages: ' + str(e)) from e
 
 
-    def get_available_packages(self, dist_upgrade: bool = False) -> list:
-        """Get available packages"""
+    def get_available_packages(self, dist_upgrade: bool = False, cached: bool = False) -> list:
+        """Get available packages
+
+        cached: from the last cache update, even if a repository was unavailable (see update_cache())
+        """
         try:
             update_status('Getting available packages')
 
             with self.package_lock(shared=True):
-                return self.my_package_manager_controller.get_available_packages(dist_upgrade)
+                return self.my_package_manager_controller.get_available_packages(dist_upgrade, cached)
 
         except Exception as e:
             raise LinupdateException('error while retrieving available packages: ' + str(e)) from e
@@ -466,6 +470,12 @@ class Package:
 
             del restart_file, configuration, packages_list, ignore_exclusions
 
+        # The next packages have not been updated: always reported, whatever the exit_on_package_update_error option
+        except ServiceStopException as e:
+            print('\n' + Fore.RED + ' Packages update interrupted: ' + str(e) + Style.RESET_ALL)
+            self.summary['update']['status'] = 'failed'
+            raise
+
         except Exception as e:
             print('\n' + Fore.RED + ' Packages update failed: ' + str(e) + Style.RESET_ALL)
             self.summary['update']['status'] = 'failed'
@@ -504,6 +514,30 @@ class Package:
             raise LinupdateException('Critical error: package update failed')
 
 
+    def get_database_state(self) -> Optional[list]:
+        """Return the state (modification time and size) of the files written when packages are installed, updated or removed,
+        by linupdate or by any other tool. The queries do not change it
+
+        None while packages are being changed: linupdate is updating them, or a transaction of the package manager is running
+        """
+        if Lock.is_locked('package', exclusive_only=True) or any(Lock.is_posix_locked(path) for path in self.my_package_manager_controller.database_locks):
+            return None
+
+        state = []
+
+        for path in self.my_package_manager_controller.database_files:
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+
+            # The journal of the rpm database is empty between two transactions, and can then be created by a query
+            if stat.st_size > 0:
+                state.append((path, stat.st_mtime_ns, stat.st_size))
+
+        return state
+
+
     def get_history(self) -> list:
         """Return the history entries (log files or history Ids), the newest first"""
         with self.package_lock(shared=True):
@@ -515,8 +549,7 @@ class Package:
 
         latest_event: start date and time of the last event received by the reposerver, the parsing stops at its entry
 
-        Under the shared lock, as the other queries: with dnf, one command per history entry, which would make the
-        commands of an update run meanwhile wait for each of them
+        Under the shared lock, as the other queries: with dnf, they would make the commands of an update run meanwhile wait
         """
         with self.package_lock(shared=True):
             return self.my_package_manager_controller.parse_history(entries, latest_event)

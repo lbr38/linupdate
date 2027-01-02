@@ -3,23 +3,31 @@
 """APT package manager backend (Debian based systems)."""
 
 # Import libraries
-import subprocess
+import bz2
 import glob
+import gzip
+import lzma
 import os
 import re
 import shlex
+import subprocess
 import sys
 import time
-import fcntl
+import zlib
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 import apt
+import apt_pkg
 from colorama import Fore, Style
 
 # Import classes
 from src.controllers.log_to_file import LogToFile
+from src.controllers.app.service_stop import ServiceStop
 from src.controllers.app.utils import Utils
 from src.controllers.status import update_status, save_status, restore_status
+from src.controllers.lock import Lock
+from src.controllers.package.history import History
 from src.controllers.linupdate_exception import LinupdateException
 
 class Apt:
@@ -27,6 +35,24 @@ class Apt:
 
     apt.Cache() opens the cache by itself: calling its open() method again would read all the packages lists a second time
     """
+    # Compression of the rotated history files (see logrotate), by the first bytes of the file
+    COMPRESSIONS = ((b'\x1f\x8b', gzip.open), (b'BZh', bz2.open), (b'\xfd7zXZ\x00', lzma.open))
+
+    # Packages changed by a transaction, by field of the apt history: state sent to the reposerver, and position of the
+    # version ('Upgrade: name:arch (old version, new version)')
+    HISTORY_FIELDS = {
+        'Install': ('installed', 0),
+        'Reinstall': ('reinstalled', 0),
+        'Upgrade': ('upgraded', 1),
+        'Downgrade': ('downgraded', 1),
+        'Remove': ('removed', 0),
+        'Disappeared': ('removed', 0),
+        'Purge': ('purged', 0)
+    }
+
+    # Fields of the dpkg database read for each package (see dpkg-query --showformat)
+    INVENTORY_FIELDS = ('db:Status-Status', 'Package', 'Architecture', 'Version', 'source:Package', 'source:Version', 'Maintainer')
+
     def __init__(self) -> None:
         # Define some default options
         self.dist_upgrade = False
@@ -42,8 +68,23 @@ class Apt:
         # Packages lists and Release files of all repositories
         self.lists_dir = '/var/lib/apt/lists'
 
+        # Files written when packages change, whatever the tool (apt, dpkg, PackageKit...), and not by the queries. The apt
+        # history too: the end of a transaction is written there last, the last one is not sent without it (see History)
+        self.database_files = ['/var/lib/dpkg/status', '/var/log/apt/history.log']
+
+        # Files locked during a transaction
+        self.database_locks = ['/var/lib/dpkg/lock-frontend', '/var/lib/dpkg/lock']
+
         # Set by update()
         self.summary = None
+
+        # Architecture of the host, see get_native_architecture()
+        self.native_architecture = None
+
+        # The binary cache of apt is considered as up to date if the dpkg database has the same size and modification time, in
+        # seconds: two transactions following each other can leave the packages of the second one as still to update. The cache
+        # is built in memory instead, which is as fast
+        apt_pkg.config.set('Dir::Cache::pkgcache', '')
 
 
     def get_security_packages_set(self) -> set:
@@ -72,31 +113,44 @@ class Apt:
 
 
     def is_security_update(self, pkg) -> bool:
-        """Return True if candidate package version comes from a security repository"""
+        """Return True if the update of a package installs a security fix: its candidate version comes from a security
+        repository, or a version between the installed one and the candidate does (a security fix is often followed by a bug
+        fix published in another repository)"""
         try:
             if not pkg.candidate:
                 return False
 
-            for origin in pkg.candidate.origins:
-                archive = str(getattr(origin, 'archive', '') or '').lower()
-                label = str(getattr(origin, 'label', '') or '').lower()
-                site = str(getattr(origin, 'site', '') or '').lower()
-                origin_name = str(getattr(origin, 'origin', '') or '').lower()
+            versions = [pkg.candidate]
 
-                if '-security' in archive:
-                    return True
-                if 'security' in label:
-                    return True
-                if 'security.debian.org' in site:
-                    return True
-                if 'debian-security' in origin_name:
-                    return True
-                if 'ubuntuesm' in origin_name:
-                    return True
+            if pkg.installed:
+                versions += [version for version in pkg.versions if pkg.installed < version < pkg.candidate]
 
-            return False
+            return any(self.is_security_version(version) for version in versions)
         except Exception:
             return False
+
+
+    @staticmethod
+    def is_security_version(version) -> bool:
+        """Return True if a package version (apt.package.Version) comes from a security repository"""
+        for origin in version.origins:
+            archive = str(getattr(origin, 'archive', '') or '').lower()
+            label = str(getattr(origin, 'label', '') or '').lower()
+            site = str(getattr(origin, 'site', '') or '').lower()
+            origin_name = str(getattr(origin, 'origin', '') or '').lower()
+
+            if '-security' in archive:
+                return True
+            if 'security' in label:
+                return True
+            if 'security.debian.org' in site:
+                return True
+            if 'debian-security' in origin_name:
+                return True
+            if 'ubuntuesm' in origin_name:
+                return True
+
+        return False
 
 
     def get_current_version(self, package) -> str:
@@ -186,27 +240,52 @@ class Apt:
     def get_installed_packages(self) -> list:
         """Return list of installed apt packages, sorted by name
 
-        Each package gives its name and version (unchanged since linupdate 3.17), then the details of get_version_details()
+        Each package gives its name (with its architecture if it is a foreign one, e.g. libc6:i386) and version, then its
+        architecture, its source package (name and version) and its maintainer: a vulnerability scanner identifies Debian and
+        Ubuntu packages by their source package, and the maintainer tells official packages from third-party ones
+
+        The dpkg database is read directly: the inventory does not depend on the configuration of the repositories, and is up to
+        date whatever the state of the apt cache
         """
+        # One line per package, values separated by tabs, e.g. dpkg-query -W --showformat='${Package}\t${Version}\n'
+        # Output decoded as UTF-8 whatever the locale (a maintainer name can contain non-ASCII characters)
+        result = subprocess.run(
+            ['dpkg-query', '-W', '--showformat', '\\t'.join('${' + field + '}' for field in self.INVENTORY_FIELDS) + '\\n'],
+            stdout = subprocess.PIPE,
+            stderr = subprocess.PIPE,
+            encoding = 'utf-8',
+            errors = 'replace',
+            check = False
+        )
+
         packages_list = []
 
-        try:
-            aptcache = apt.Cache()
+        for line in result.stdout.split('\n'):
+            values = line.split('\t')
 
-            try:
-                for pkg in aptcache:
-                    if pkg.installed:
-                        package = {
-                            'name': pkg.name,
-                            'version': pkg.installed.version,
-                        }
-                        package.update(self.get_version_details(pkg.installed))
-                        packages_list.append(package)
-            finally:
-                aptcache.close()
+            # Skip a malformed line (should not happen)
+            if len(values) != len(self.INVENTORY_FIELDS):
+                continue
 
-        except Exception as e:
-            raise LinupdateException('could not get installed packages: ' + str(e)) from e
+            status, name, arch, version, source_name, source_version, maintainer = values
+
+            # Packages not installed, or removed but not purged. The other states (e.g. a package whose configuration has failed)
+            # are those of packages whose files are on the host
+            if status in ('not-installed', 'config-files') or version == '':
+                continue
+
+            packages_list.append({
+                'name': self.get_package_name(name, arch),
+                'version': version,
+                'arch': arch,
+                'source_name': source_name,
+                'source_version': source_version,
+                'maintainer': maintainer
+            })
+
+        # Quit if an error occurred or if no package was read: an empty inventory must never be sent
+        if result.returncode != 0 or not packages_list:
+            raise LinupdateException('could not get installed packages: ' + (result.stderr.strip() or 'no package found'))
 
         # Sort the list by package name
         packages_list.sort(key=lambda x: x['name'])
@@ -214,26 +293,36 @@ class Apt:
         return packages_list
 
 
-    @staticmethod
-    def get_version_details(version) -> dict:
-        """Return the architecture, source package (name and version) and maintainer of a package version (apt.package.Version)
+    def get_native_architecture(self) -> str:
+        """Return the architecture of the host as named by dpkg (e.g. amd64)"""
+        if self.native_architecture is None:
+            result = subprocess.run(
+                ['dpkg', '--print-architecture'],
+                stdout = subprocess.PIPE,
+                stderr = subprocess.PIPE,
+                universal_newlines = True,
+                check = False
+            )
 
-        A vulnerability scanner identifies Debian and Ubuntu packages by their source package, and the maintainer tells
-        official packages from third-party ones. Not blocking: if they cannot be read, the package is sent without them
-        """
-        try:
-            return {
-                'arch': version.architecture,
-                'source_name': version.source_name,
-                'source_version': version.source_version,
-                'maintainer': version.record.get('Maintainer', ''),
-            }
-        except Exception:
-            return {}
+            if result.returncode != 0 or result.stdout.strip() == '':
+                raise LinupdateException('could not get the architecture of the host: ' + result.stderr.strip())
+
+            self.native_architecture = result.stdout.strip()
+
+        return self.native_architecture
 
 
-    def get_available_packages(self, dist_upgrade: bool = False) -> list:
-        """Return list of available apt packages, sorted by name"""
+    def get_package_name(self, name: str, arch: str) -> str:
+        """Return the name under which a package is known by the reposerver: followed by its architecture if it is a foreign one
+        (e.g. libc6:i386), as named by apt"""
+        if arch in ('', 'all', self.get_native_architecture()):
+            return name
+
+        return name + ':' + arch
+
+
+    def get_available_packages(self, dist_upgrade: bool = False, _cached: bool = False) -> list:
+        """Return list of available apt packages, sorted by name. The packages lists are always read from the cache"""
         packages_list = []
 
         aptcache = apt.Cache()
@@ -283,6 +372,7 @@ class Apt:
 
         Default timeout is 60 seconds
         """
+        # The locks are only tested: taking them, even briefly, would make an apt command started at the same time fail
         lock_files = [
             '/var/lib/dpkg/lock',
             '/var/lib/dpkg/lock-frontend',
@@ -296,17 +386,7 @@ class Apt:
         start_time = time.time()
 
         while time.time() - start_time < timeout:
-            locks_held = False
-            for lock_file in lock_files:
-                if os.path.exists(lock_file):
-                    try:
-                        with open(lock_file, 'w', encoding='utf-8') as handle:
-                            fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except IOError:
-                        locks_held = True
-                        break
-
-            if not locks_held:
+            if not any(Lock.is_posix_locked(lock_file) for lock_file in lock_files):
                 # Restore status message
                 restore_status()
                 return
@@ -356,6 +436,8 @@ class Apt:
                 stdout = subprocess.PIPE,
                 stderr = subprocess.PIPE,
                 universal_newlines = True,
+                # Its messages contain the names and descriptions of the repositories, in any encoding
+                errors = 'replace',
                 check = False
             )
         except Exception as e:
@@ -545,12 +627,17 @@ class Apt:
                 if dry_run:
                     cmd += ' --dry-run'
 
+                # The stop of the service waits for the command only if it is already running
+                ServiceStop.check()
+
                 # Leaving the 'with' block closes the pipe and waits for the command to finish
                 with subprocess.Popen(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     universal_newlines=True,
+                    # The scripts of the packages may print anything
+                    errors='replace',
                     shell = True
                 ) as popen:
                     # Print lines as they are read
@@ -568,7 +655,7 @@ class Apt:
                 sys.stdout.write('\r')
 
                 # Get log content
-                with open(log, 'r', encoding='utf-8') as file:
+                with open(log, 'r', encoding='utf-8', errors='replace') as file:
                     log_content = Utils().clean_log(file.read())
 
                 # If command failed, either raise an exception or print a warning
@@ -625,243 +712,127 @@ class Apt:
         latest_event: start date and time ({'date': ..., 'time': ...}) of the last event received by the reposerver, the
         parsing stops at its history entry: the reposerver has received it and the older ones
         """
-        # Initialize a list of events
-        events = []
+        entries = []
 
-        # True once the history entry of latest_event is reached
-        latest_event_reached = False
-
-        # Parse each apt history files
         for history_file in history_files:
-            # If file is empty (e.g. file has been rotated), ignore it
-            if os.stat(history_file).st_size == 0:
-                continue
-
-            # Retrieve all Start-Date in the history file
-            result = subprocess.run(
-                ['zgrep "^Start-Date:*" ' + history_file],
-                stdout = subprocess.PIPE, # subprocess.PIPE & subprocess.PIPE are alias of 'capture_output = True'
-                stderr = subprocess.PIPE,
-                universal_newlines = True, # Alias of 'text = True'
-                shell = True,
-                check = False
-            )
-
-            # Quit if an error occurred
-            if result.returncode != 0:
-                raise LinupdateException('no result matching the pattern "Start-Date" in file ' + history_file)
-
-            # Split the result into a list, the newest entry first (apt appends its entries to the file)
-            start_dates = result.stdout.strip().split('\n')
-            start_dates.reverse()
-
-            for start_date in start_dates:
-                # Reset all variables for each event
-                installed_packages = ''
-                upgraded_packages = ''
-                removed_packages = ''
-                purged_packages = ''
-                downgraded_packages = ''
-                reinstalled_packages = ''
-                installed_packages_json = ''
-                upgraded_packages_json = ''
-                removed_packages_json = ''
-                purged_packages_json = ''
-                downgraded_packages_json = ''
-                reinstalled_packages_json = ''
-
-                # Retrieve the event block : from the start date (START_DATE) to the next empty line
-                # If the file is compressed, we must use zcat to read it
-                if history_file.endswith('.gz'):
-                    result = subprocess.run(
-                        ['zcat ' + history_file + ' | sed -n "/' + start_date + '/,/^$/p"'],
-                        stdout = subprocess.PIPE, # subprocess.PIPE & subprocess.PIPE are alias of 'capture_output = True'
-                        stderr = subprocess.PIPE,
-                        universal_newlines = True, # Alias of 'text = True'
-                        shell = True,
-                        check = False
-                    )
-
-                # If the file is not compressed, we can use sed directly
-                else:
-                    result = subprocess.run(
-                        ['sed -n "/' + start_date + '/,/^$/p" ' + history_file],
-                        stdout = subprocess.PIPE, # subprocess.PIPE & subprocess.PIPE are alias of 'capture_output = True'
-                        stderr = subprocess.PIPE,
-                        universal_newlines = True, # Alias of 'text = True'
-                        shell = True,
-                        check = False
-                    )
-
-                if result.returncode != 0:
-                    raise LinupdateException('no event found for date "' + start_date + '" in file ' + history_file)
-
-                # Retrieve event block lines
-                event = result.stdout.strip()
-
-                # From the retrieved event block, we can get the start date and time and the end date and time
-                # If the event block does not contain a Start-Date or an End-Date, ignore the event (the event might be
-                # incomplete because the log file was being written at the same time)
-                if not re.search(r'^Start-Date: (.+)', event):
-                    continue
-                if not re.search(r'End-Date: (.+)', event):
-                    continue
-
-                date_start = re.search(r'^Start-Date: (.+)', event).group(1).split()[0].strip()
-                time_start = re.search(r'^Start-Date: (.+)', event).group(1).split()[1].strip()
-                date_end = re.search(r'End-Date: (.+)', event).group(1).split()[0].strip()
-                time_end = re.search(r'End-Date: (.+)', event).group(1).split()[1].strip()
+            for entry in self.parse_history_file(history_file):
+                event = entry['event']
 
                 # History entry of the last event received by the reposerver: it has received the older ones too
-                if latest_event is not None and date_start == latest_event['date'] and time_start == latest_event['time']:
-                    latest_event_reached = True
-                    break
+                if latest_event is not None and (event['date_start'], event['time_start']) == (latest_event['date'], latest_event['time']):
+                    return History.get_events(entries, self.get_installed_packages)
 
-                # Retrieve the event command, ignore event if no command found
-                if not re.search(r'Commandline: (.+)', event):
-                    continue
+                entries.append(entry)
 
-                command = re.search(r'Commandline: (.+)', event).group(1).strip()
-
-                # Retrieve packages installed, removed, upgraded, downgraded, etc.
-                if re.search(r'Install: (.+)', event):
-                    installed_packages = re.search(r'Install: (.+)', event).group(1).strip()
-                if re.search(r'Upgrade: (.+)', event):
-                    upgraded_packages = re.search(r'Upgrade: (.+)', event).group(1).strip()
-                if re.search(r'Remove: (.+)', event):
-                    removed_packages = re.search(r'Remove: (.+)', event).group(1).strip()
-                if re.search(r'Purge: (.+)', event):
-                    purged_packages = re.search(r'Purge: (.+)', event).group(1).strip()
-                if re.search(r'Downgrade: (.+)', event):
-                    downgraded_packages = re.search(r'Downgrade: (.+)', event).group(1).strip()
-                if re.search(r'Reinstall: (.+)', event):
-                    reinstalled_packages = re.search(r'Reinstall: (.+)', event).group(1).strip()
-
-                # Parse packages lists and convert them to JSON
-                if installed_packages != '':
-                    installed_packages_json = self.parse_packages_line_to_json(installed_packages, 'install')
-
-                if upgraded_packages != '':
-                    upgraded_packages_json = self.parse_packages_line_to_json(upgraded_packages, 'upgrade')
-
-                if removed_packages != '':
-                    removed_packages_json = self.parse_packages_line_to_json(removed_packages, 'remove')
-
-                if purged_packages != '':
-                    purged_packages_json = self.parse_packages_line_to_json(purged_packages, 'purge')
-
-                if downgraded_packages != '':
-                    downgraded_packages_json = self.parse_packages_line_to_json(downgraded_packages, 'downgrade')
-
-                if reinstalled_packages != '':
-                    reinstalled_packages_json = self.parse_packages_line_to_json(reinstalled_packages, 'reinstall')
-
-                # Create the event JSON object
-                event = {
-                    'date_start': date_start,
-                    'time_start': time_start,
-                    'date_end': date_end,
-                    'time_end': time_end,
-                    'command': command
-                }
-
-                if installed_packages_json != '':
-                    event['installed'] = installed_packages_json
-
-                if upgraded_packages_json != '':
-                    event['upgraded'] = upgraded_packages_json
-
-                if removed_packages_json != '':
-                    event['removed'] = removed_packages_json
-
-                if purged_packages_json != '':
-                    event['purged'] = purged_packages_json
-
-                if downgraded_packages_json != '':
-                    event['downgraded'] = downgraded_packages_json
-
-                if reinstalled_packages_json != '':
-                    event['reinstalled'] = reinstalled_packages_json
-
-                # Add the event to the list of events
-                events.append(event)
-
-                del installed_packages, upgraded_packages, removed_packages, purged_packages
-                del downgraded_packages, reinstalled_packages, installed_packages_json
-                del upgraded_packages_json, removed_packages_json, purged_packages_json
-                del downgraded_packages_json, reinstalled_packages_json, event
-                del date_start, time_start, date_end, time_end
-                del command
-
-            del history_file, result, start_dates
-
-            if latest_event_reached:
-                break
-
-        del history_files
-
-        # Oldest first: the reposerver stores the events in the order received, its last received event then tells
-        # from which history entry the next sending starts
-        events.reverse()
-
-        return events
+        return History.get_events(entries, self.get_installed_packages)
 
 
-    def parse_packages_line_to_json(self, packages: str, action: str) -> list:
-        """Parse a string of one or multiple package(s) into a list of JSON objects"""
-        packages_json = []
+    def parse_history_file(self, history_file: str) -> list:
+        """Return the entries of an apt history log file, the newest first (see History)"""
+        entries = []
 
-        # If there is more than one package on the same line
         # e.g.
-        # libc6-i386:amd64 (2.35-0ubuntu3.7, 2.35-0ubuntu3.8), libc6:amd64 (2.35-0ubuntu3.7, 2.35-0ubuntu3.8), libc6:i386 (2.35-0ubuntu3.7, 2.35-0ubuntu3.8), libc-dev-bin:amd64 (2.35-0ubuntu3.7, 2.35-0ubuntu3.8), libc6-dbg:amd64 (2.35-0ubuntu3.7, 2.35-0ubuntu3.8), libc6-dev:amd64 (2.35-0ubuntu3.7, 2.35-0ubuntu3.8)
-        if re.search(r"\),", packages):
-            # Split all the packages from the same line into a list
-            packages = re.sub(r"\),", "\n", packages).split('\n')
+        # Start-Date: 2024-05-03  11:00:01
+        # Commandline: /usr/bin/apt-get -y upgrade
+        # Requested-By: admin (1000)
+        # Upgrade: libc6:amd64 (2.36-9+deb12u4, 2.36-9+deb12u7), curl:amd64 (7.88.1-10+deb12u5, 7.88.1-10+deb12u8)
+        # End-Date: 2024-05-03  11:00:30
+        for block in re.findall(r'^Start-Date: .*(?:\n(?!Start-Date: ).*)*', self.read_history_file(history_file), re.MULTILINE):
+            fields = dict(re.findall(r'^([A-Z][A-Za-z-]*): (.*)$', block, re.MULTILINE))
+            date_start, time_start = self.parse_date(fields.get('Start-Date', ''))
+            date_end, time_end = self.parse_date(fields.get('End-Date', ''))
 
-        # Else if there is only one package on the same line, just split the line into a list
-        else:
-            packages = packages.split('\n')
-
-        # For all packages in the list, retrieve the name and the version
-        for package in packages:
-            # First, remove extra spaces
-            package = package.strip()
-
-            # Then, split the package into name and version
-            name = package.split(' ')[0]
-
-            # Depending on the action, the version to retrieve is on a different position
-            if action in ('install', 'remove', 'purge', 'reinstall'):
-                version = package.split(' ')[1]
-            if action in ('upgrade', 'downgrade'):
-                version = package.split(' ')[2]
-
-            # Remove parenthesis, commas, colons and spaces from name and version
-            for char in ['(', ')', ',', ' ']:
-                name = name.replace(char, '')
-                version = version.replace(char, '')
-
-            # Also remove architecture suffix from name
-            # A Debian package name cannot contain ':', so everything after it is the architecture (e.g. libc6:amd64 => libc6)
-            name = name.split(':')[0]
-
-            # If package name is empty (should not happen), ignore it
-            if name == '':
+            if date_start == '':
                 continue
 
-            # If version is empty (sometimes it can be), set it to 'unknown'
-            if version == '':
-                version = 'unknown'
+            event = {
+                'date_start': date_start,
+                'time_start': time_start,
+                'date_end': date_end,
+                'time_end': time_end,
+                # Not always present, e.g. aptitude or a tool using python-apt
+                'command': fields.get('Commandline', '').strip()
+            }
 
-            # Add the package to the list of packages
+            replaced = []
+
+            # Packages whose files were all taken over by another package: dpkg has removed them, even if the transaction had just
+            # updated them, or installed them (they have no version in this case)
+            disappeared = [package['name'] for package in self.parse_packages_line_to_json(fields.get('Disappeared', ''), 0)]
+
+            for field, (state, position) in self.HISTORY_FIELDS.items():
+                packages = [
+                    package for package in self.parse_packages_line_to_json(fields.get(field, ''), position)
+                    if package['name'] not in disappeared or (field == 'Disappeared' and package['version'] != 'unknown')
+                ]
+
+                if packages:
+                    event.setdefault(state, []).extend(packages)
+
+                # The previous version comes before the new one
+                if position > 0:
+                    replaced += self.parse_packages_line_to_json(fields.get(field, ''), 0)
+
+            # apt records the packages before changing them: a transaction in error, or interrupted (no end), may have changed
+            # only some of them
+            entries.append({'event': event, 'replaced': replaced, 'failed': date_end == '' or 'Error' in fields})
+
+        entries.reverse()
+
+        return entries
+
+
+    @staticmethod
+    def parse_date(value: str) -> tuple:
+        """Return the date and the time of a field of the apt history, empty if they are missing or invalid (e.g. damaged file): the
+        reposerver refuses invalid ones"""
+        match = re.fullmatch(r'(\d{4}-\d\d-\d\d) +(\d\d:\d\d:\d\d)', value.strip())
+
+        if match is None:
+            return '', ''
+
+        try:
+            datetime.strptime(' '.join(match.groups()), '%Y-%m-%d %H:%M:%S')
+        except ValueError:
+            return '', ''
+
+        return match.groups()
+
+
+    def read_history_file(self, history_file: str) -> str:
+        """Return the content of an apt history log file, compressed or not. An unreadable file is ignored: it must not prevent
+        the other ones from being sent"""
+        try:
+            with open(history_file, 'rb') as file:
+                start = file.read(6)
+
+            open_file = next((opener for signature, opener in self.COMPRESSIONS if start.startswith(signature)), open)
+
+            with open_file(history_file, 'rt', encoding='utf-8', errors='replace') as file:
+                return file.read()
+        except (OSError, EOFError, zlib.error, lzma.LZMAError) as e:
+            print(Fore.YELLOW + ' Warning: could not read ' + history_file + ', ignoring it: ' + str(e) + Style.RESET_ALL)
+            return ''
+
+
+    def parse_packages_line_to_json(self, packages: str, position: int) -> list:
+        """Parse a line of the apt history (one or multiple packages) into a list of JSON objects
+
+        position: position of the version to return for each package, depending on the action of the line (see HISTORY_FIELDS)
+
+        e.g. libc6:amd64 (2.35-0ubuntu3.7, 2.35-0ubuntu3.8), libc6:i386 (2.35-0ubuntu3.7, 2.35-0ubuntu3.8), libfoo:amd64 (1.0, automatic)
+        """
+        packages_json = []
+
+        for full_name, versions in re.findall(r'([^\s,()]+) \(([^)]*)\)', packages):
+            # A Debian package name cannot contain ':', so everything after it is the architecture
+            name, _, arch = full_name.partition(':')
+            versions = versions.split(', ')
+
             packages_json.append({
-                'name': name,
-                'version': version
+                'name': self.get_package_name(name, arch),
+                # If version is empty (sometimes it can be), set it to 'unknown'
+                'version': (versions[position] if position < len(versions) else versions[-1]) or 'unknown'
             })
 
-            del name, version, char
-
-        del packages, action
-
-        # Return the list of packages as JSON
         return packages_json

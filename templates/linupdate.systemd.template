@@ -5,6 +5,12 @@ After=network.target
 [Service]
 Type=simple
 ExecStart=/opt/linupdate/service.py
+# Before stopping the service, let the package being updated by its agent finish, if any (it can be long, e.g. a kernel)
+ExecStop=-/opt/linupdate/service.py wait-for-update
+TimeoutStopSec=900
+# Start the service again, after a while, if it failed or has been killed (e.g. lack of memory, see OOMScoreAdjust)
+Restart=on-failure
+RestartSec=60
 # Limit CPU usage (% of CPU time) (default 100%)
 # Example: CPUQuota=20% ensures that the executed processes will never get more than 20% CPU time on one CPU
 CPUQuota=100%

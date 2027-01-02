@@ -7,6 +7,7 @@ import os
 import subprocess
 import platform
 import socket
+from typing import Optional
 import distro
 import psutil
 from src.controllers.linupdate_exception import LinupdateException
@@ -42,14 +43,21 @@ class System:
         raise LinupdateException('This program does not support your Linux distribution "' + distro.name() + '" yet.')
 
 
+    @staticmethod
+    def get_distribution() -> distro.LinuxDistribution:
+        """Return the distribution as it is now: the functions of the distro module keep what they have read first, the agent would send
+        the previous version until its restart when the host is upgraded"""
+        return distro.LinuxDistribution()
+
+
     def get_os_name(self) -> str:
         """Return the OS name"""
-        return distro.name()
+        return self.get_distribution().name()
 
 
     def get_os_version(self) -> str:
         """Return the OS version"""
-        return distro.version()
+        return self.get_distribution().version()
 
 
     def get_os_release(self) -> dict:
@@ -59,7 +67,7 @@ class System:
         The reposerver uses them to match the packages with the vulnerability databases of the distribution (or of its parent)
         """
         fields = ['id', 'id_like', 'version_id', 'version_codename', 'ubuntu_codename', 'debian_codename']
-        os_release = distro.os_release_info()
+        os_release = self.get_distribution().os_release_info()
 
         return {field: os_release[field] for field in fields if os_release.get(field)}
 
@@ -210,24 +218,23 @@ class System:
         return socket.getfqdn(hostname)
 
 
-    def reboot_required(self) -> bool:
-        """Return True if a reboot is required"""
-        if self.get_os_family() == 'Debian' and os.path.isfile('/var/run/reboot-required'):
-            return True
+    def reboot_required(self) -> Optional[bool]:
+        """Return True if the distribution requires a reboot, None if it cannot be checked"""
+        # File created by the packages that require a reboot (e.g. the kernel)
+        if self.get_os_family() == 'Debian':
+            return os.path.isfile('/var/run/reboot-required')
 
-        if self.get_os_family() == 'Redhat' and os.path.isfile('/usr/bin/needs-restarting'):
-            result = subprocess.run(
-                ["/usr/bin/needs-restarting", "-r"],
-                stdout = subprocess.PIPE, # subprocess.PIPE & subprocess.PIPE are alias of 'capture_output = True'
-                stderr = subprocess.PIPE,
-                universal_newlines = True, # Alias of 'text = True'
-                check = False
-            )
+        from src.controllers.package.dnf import Dnf  # pylint: disable=import-outside-toplevel
 
-            if result.returncode != 0:
-                return True
+        # Plugin of dnf (package dnf-plugins-core, or dnf5-plugins on Fedora 41+). It does not need the repositories: use what is in
+        # cache, even nothing
+        result = Dnf().run_dnf(Dnf.CACHE_ONLY + 'needs-restarting -r')
 
-        return False
+        if result.returncode == 0:
+            return False
+
+        # The exit code is the same if a reboot is required and in case of error (e.g. plugin not installed)
+        return True if 'Reboot is required' in result.stdout else None
 
 
     def reboot(self) -> None:

@@ -13,7 +13,6 @@ import random
 import ssl
 from pathlib import Path
 from shutil import rmtree
-import pyinotify
 import websocket
 
 # Import classes
@@ -70,17 +69,14 @@ class Agent:
         self.config_controller = Config()
         self.reposerver_status_controller = Status()
         self.package_controller = Package()
-        self.sender = Sender(self.reposerver_status_controller)
+        self.sender = Sender(self.reposerver_status_controller, self.package_controller)
 
         # Set default values
         self.authenticated = False
         self.configuration = None
-        self.log_file = None
+        self.connection_settings = None
         self.websocket = None
         self.delayed_processes = []
-        self.inotify_is_running = False
-        self.inotify_exception = None
-        self.last_inotify_event_time = None
         self.websocket_thread = None
         self.websocket_stop = threading.Event()
         self.websocket_opened_at = None
@@ -142,50 +138,34 @@ class Agent:
             print('[reposerver-agent] Reposerver agent is disabled. Quitting.')
             sys.exit(0)
 
-        # Checking that a log file exists for yum/dnf or apt
-        if Path('/var/log/yum.log').is_file():
-            self.log_file = '/var/log/yum.log'
-        elif Path('/var/log/dnf.log').is_file():
-            self.log_file = '/var/log/dnf.log'
-        elif Path('/var/log/apt/history.log').is_file():
-            self.log_file = '/var/log/apt/history.log'
-        else:
-            raise LinupdateException('no log file found for yum/dnf or apt')
+        # The connections to the reposerver keep the settings they were created with: quit if these have changed, the service
+        # starts the agent again with the new ones
+        if self.connection_settings_changed():
+            print('[reposerver-agent] The settings of the connection to the reposerver have changed. Restarting the agent.')
+            sys.exit(0)
 
         del enabled_modules
 
 
-    def on_inotify_change(self, _ev) -> None:
-        """Run functions when an inotify event is detected"""
-        # If packages are being installed, then do nothing for now (package-info is triggered after the update)
-        if Lock.is_locked('package', exclusive_only=True):
-            return
+    def connection_settings_changed(self) -> bool:
+        """Return True if the settings of the connection to the reposerver are not those of the first call anymore"""
+        settings = (
+            self.configuration['reposerver']['url'],
+            self.configuration['client']['auth'],
+            self.configuration['client'].get('verify_ssl', True),
+            self.configuration['agent']['listen']
+        )
 
-        # Message for debugging
-        # print('[reposerver-agent][debug] New event has been detected in ' + self.log_file + ' - triggering packages informations.')
-        Trigger().create('package-info')
+        if self.connection_settings is None:
+            self.connection_settings = settings
+
+        return settings != self.connection_settings
 
 
-    def run_inotify_package_event(self) -> None:
-        """Run inotify process to scan for package events"""
-        print('[reposerver-agent] Starting package event monitoring from ' + self.log_file)
-
-        try:
-            # Set inotify process as running to prevent multiple processes from running
-            self.inotify_is_running = True
-            self.last_inotify_event_time = None
-
-            watch_manager = pyinotify.WatchManager()
-            # quiet=False => raise Exception
-            watch_manager.add_watch(self.log_file, pyinotify.IN_CLOSE_WRITE, self.on_inotify_change, quiet=False)
-            notifier = pyinotify.Notifier(watch_manager)
-            notifier.loop()
-
-        # If an exception is raised, then set inotify process as not running and store the exception to
-        # be read by the main function (cannot raise an exception to be read by the main function, it does not work, so store it instead)
-        except (pyinotify.WatchManagerError, Exception) as e:
-            self.inotify_is_running = False
-            self.inotify_exception = str(e)
+    def has_active_requests(self) -> bool:
+        """Return True if a request of the reposerver is waiting to be processed or being processed"""
+        with self.requests_lock:
+            return bool(self.active_requests)
 
 
     def send_message(self, message: dict) -> bool:
@@ -215,6 +195,14 @@ class Agent:
                 'status': status
             }
         })
+
+
+    def send_unsaved_response(self, request_id: str, status: str, summary, error) -> None:
+        """Send the response of a request that could not be saved (e.g. no space left): only once, and without the log"""
+        response = {'request-id': request_id, 'status': status, 'summary': summary, 'error': error}
+
+        self.send_message({'response-to-request': {field: value for field, value in response.items() if value}})
+        rmtree(self.request_dir + '/' + request_id, ignore_errors=True)
 
 
     def save_request_response(self, request_id: str, status: str, summary, error) -> None:
@@ -496,18 +484,26 @@ class Agent:
             print('[reposerver-agent] Received a request with an invalid Id from reposerver, ignored')
             return
 
-        with self.requests_lock:
-            # A request is sent again if the reposerver has not received its acknowledgement (e.g. connection lost):
-            # it is processed only once, its directory remains until the reposerver has received its response
-            already_received = request_id in self.active_requests or Path(self.request_dir + '/' + request_id).is_dir()
+        try:
+            with self.requests_lock:
+                # A request is sent again if the reposerver has not received its acknowledgement (e.g. connection lost):
+                # it is processed only once, its directory remains until the reposerver has received its response
+                already_received = request_id in self.active_requests or Path(self.request_dir + '/' + request_id).is_dir()
 
-            if not already_received:
-                Path(self.request_dir + '/' + request_id).mkdir(parents=True, exist_ok=True)
-                self.active_requests.add(request_id)
+                if not already_received:
+                    Path(self.request_dir + '/' + request_id).mkdir(parents=True, exist_ok=True)
 
-                # The request directory is never empty: an empty directory comes from an older agent version
-                with open(self.request_dir + '/' + request_id + '/request', 'w', encoding='utf-8') as file:
-                    json.dump(message, file)
+                    # The request directory is never empty: an empty directory comes from an older agent version
+                    with open(self.request_dir + '/' + request_id + '/request', 'w', encoding='utf-8') as file:
+                        json.dump(message, file)
+
+                    self.active_requests.add(request_id)
+
+        # e.g. no space left
+        except OSError as e:
+            print('[reposerver-agent] Error: could not save request #' + request_id + ', reporting it as failed: ' + str(e))
+            self.send_unsaved_response(request_id, 'failed', None, 'could not save the request: ' + str(e))
+            return
 
         # Acknowledge the request, the reposerver sends it again otherwise
         self.send_message({'request-received': {'request-id': request_id}})
@@ -581,7 +577,12 @@ class Agent:
                     self.processing_request = None
 
             # First, save the response to files, in case it cannot be sent: it will be sent later
-            self.save_request_response(request_id, status, summary, error)
+            try:
+                self.save_request_response(request_id, status, summary, error)
+            except OSError as e:
+                print('[reposerver-agent] Error: could not save the response to request #' + request_id + ': ' + str(e))
+                self.send_unsaved_response(request_id, status, summary, error)
+                return
 
             # Then try to send it
             self.send_request_response(request_id)
@@ -929,14 +930,20 @@ class Agent:
 
     def main(self) -> None:
         """Reposerver agent main function"""
+        # Load the module that strptime() only imports at its first call, needed to send a packages change: an upgrade of the
+        # distribution may have replaced Python by then, the module would not be found anymore
+        time.strptime('2000', '%Y')
+
         # Executing regular tasks
         while True:
             # Checking that all the necessary elements are present for the agent execution.
-            # This is checked every time in case that a configuration change has been made in the configuration file
-            self.run_general_checks()
+            # This is checked every time in case that a configuration change has been made in the configuration file, except
+            # while a request is processed: the agent must not quit in the middle of an update
+            if not self.has_active_requests():
+                self.run_general_checks()
 
-            # If agent listening is enabled, open websocket, before sending the informations below (long with dnf, one
-            # command per history entry): meanwhile, the agent receives the requests and reports the interrupted ones
+            # If agent listening is enabled, open websocket, before sending the informations below (which can be long): meanwhile,
+            # the agent receives the requests and reports the interrupted ones
             if self.configuration['agent']['listen']['enabled']:
                 # The websocket client reconnects by itself, start it again only if its thread has stopped
                 self.websocket_thread = self.start_thread(self.websocket_thread, self.websocket_client)
@@ -950,24 +957,8 @@ class Agent:
                 # If some requests logs were not sent (because the program crashed or the reposerver was unavailable for eg), then send them now
                 self.send_remaining_requests_logs()
 
-            # Informations sent to the reposerver at startup, then every hour, and when triggered by a package event.
-            # Before the start of the package events monitoring: at startup, the commands of the sending would trigger it
-            with self.requests_lock:
-                requests_active = bool(self.active_requests)
-            self.sender.send(requests_active)
-
-            # If no inotify process is running, then execute it in background
-            if not self.inotify_is_running:
-                try:
-                    # If there was an exception in the last inotify process, then raise it
-                    if self.inotify_exception:
-                        raise LinupdateException(self.inotify_exception)
-
-                    thread = threading.Thread(target=self.run_inotify_package_event)
-                    thread.daemon = True
-                    thread.start()
-                except Exception as e:
-                    raise LinupdateException('package event monitoring failed: ' + str(e)) from e
+            # Informations sent to the reposerver at startup, then every hour, and when packages have changed
+            self.sender.send(self.has_active_requests())
 
             # Sleep 5 seconds before next loop
             time.sleep(5)

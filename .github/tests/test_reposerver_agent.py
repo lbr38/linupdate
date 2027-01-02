@@ -1,9 +1,12 @@
 """Unit tests for the reposerver agent websocket handling."""
 
+import copy
+import errno
 import json
 import os
 import queue
 import ssl
+import sys
 import threading
 import time
 from pathlib import Path
@@ -44,6 +47,7 @@ def fixture_agent(tmp_path) -> Agent:
         'client': {'auth': {'id': 'host-id', 'token': 'host-token'}},
         'reposerver': {'url': 'https://repo.example.com'}
     }
+    agent.connection_settings = None
     agent.websocket = FakeWebsocket()
     agent.authenticated = True
     agent.websocket_thread = None
@@ -64,7 +68,8 @@ def fixture_agent(tmp_path) -> Agent:
     agent.reposerver_status_controller = MagicMock()
     agent.config_controller = MagicMock()
     agent.package_controller = MagicMock()
-    agent.sender = Sender(agent.reposerver_status_controller)
+    agent.package_controller.get_database_state.return_value = []
+    agent.sender = Sender(agent.reposerver_status_controller, agent.package_controller)
     return agent
 
 
@@ -161,9 +166,7 @@ class StopLoop(Exception):
 
 
 def run_main_loop(agent, monkeypatch, calls: list) -> None:
-    """Run the agent main loop until its first sleep, without the general checks nor the package events monitoring"""
-    agent.inotify_is_running = True
-    agent.inotify_exception = None
+    """Run the agent main loop until its first sleep, without the general checks"""
     monkeypatch.setattr(agent, 'run_general_checks', lambda: None)
     monkeypatch.setattr(agent, 'send_remaining_requests_logs', lambda: calls.append('send_remaining_requests_logs'))
     monkeypatch.setattr(sender_module, 'Trigger', MagicMock())
@@ -189,6 +192,16 @@ def test_main_loop_connects_before_sending_informations(agent, monkeypatch) -> N
                      'send_general_info']
 
 
+def test_main_loop_loads_strptime_module_at_startup(agent, monkeypatch) -> None:
+    """The module of strptime() is loaded at startup, not when a packages change is sent: the history was not sent anymore after an
+    upgrade of the distribution that replaced Python (No module named '_strptime')"""
+    monkeypatch.delitem(sys.modules, '_strptime', raising=False)
+
+    run_main_loop(agent, monkeypatch, record_threads(agent, monkeypatch, run=False))
+
+    assert '_strptime' in sys.modules
+
+
 def test_main_loop_keeps_running_when_a_sending_fails(agent, monkeypatch, capsys) -> None:
     """A sending that fails (e.g. reposerver under maintenance) does not stop the agent: the error used to leave the main
     loop, the agent stopped with the request being processed, and was started again up to 2 minutes later"""
@@ -200,6 +213,69 @@ def test_main_loop_keeps_running_when_a_sending_fails(agent, monkeypatch, capsys
 
     assert 'next try in 1 minute(s): Reposerver is under maintenance' in capsys.readouterr().out
     agent.reposerver_status_controller.send_packages_info.assert_not_called()
+
+
+def configure(agent, section: str, key: str, value) -> None:
+    """Change a setting of the configuration file of the module, read by the next general checks of the agent"""
+    configuration = copy.deepcopy(agent.configuration)
+    configuration[section][key] = value
+    agent.module_controller = MagicMock()
+    agent.module_controller.get_enabled.return_value = ['reposerver']
+    agent.config_controller.get_conf.return_value = configuration
+
+
+@pytest.mark.parametrize('section, key, value', [
+    ('reposerver', 'url', 'https://other.example.com'),
+    ('client', 'auth', {'id': 'other-id', 'token': 'host-token'}),
+    ('client', 'auth', {'id': 'host-id', 'token': 'other-token'}),
+    ('client', 'verify_ssl', False),
+    ('agent', 'listen', {'enabled': False})
+])
+def test_agent_quits_when_the_connection_settings_change(agent, section, key, value) -> None:
+    """The agent quits, without error, when the settings of its connections change: they were ignored until its restart. The
+    service starts it again"""
+    configure(agent, 'client', 'verify_ssl', True)
+    agent.run_general_checks()
+    agent.run_general_checks()
+    configure(agent, section, key, value)
+
+    with pytest.raises(SystemExit) as error:
+        agent.run_general_checks()
+
+    assert error.value.code == 0
+
+
+def test_agent_does_not_quit_when_another_setting_changes(agent) -> None:
+    """The other settings are read again each time they are used"""
+    agent.config_controller.get_conf.return_value = agent.configuration
+    agent.module_controller = MagicMock()
+    agent.module_controller.get_enabled.return_value = ['reposerver']
+    agent.run_general_checks()
+    configure(agent, 'client', 'nat', {'enabled': True, 'public_ip': ''})
+
+    agent.run_general_checks()
+
+    assert agent.configuration['client']['nat']['enabled']
+
+
+def test_agent_neither_quits_nor_sends_while_a_request_is_processed(agent, monkeypatch) -> None:
+    """A change of the configuration (e.g. module disabled) waits for the end of the requests: the agent stopped at once, in the
+    middle of the update that it was running. The hourly sending waits too"""
+    record_threads(agent, monkeypatch, run=False)
+    agent.active_requests = {'12'}
+    agent.module_controller = MagicMock()
+    agent.module_controller.get_enabled.return_value = []
+    monkeypatch.setattr(sender_module, 'Trigger', MagicMock())
+    monkeypatch.setattr(agent_module.time, 'sleep', MagicMock(side_effect=[None, StopLoop]))
+
+    with pytest.raises(StopLoop):
+        agent.main()
+
+    agent.reposerver_status_controller.send_general_info.assert_not_called()
+    agent.active_requests = set()
+
+    with pytest.raises(SystemExit):
+        agent.main()
 
 
 def test_authentication_lets_a_failed_sending_be_tried_again_at_once(agent, monkeypatch) -> None:
@@ -331,6 +407,52 @@ def test_failing_request_is_reported_as_failed(agent) -> None:
     assert response['status'] == 'failed'
     assert response['error'] == 'reposerver unreachable'
     assert not Lock.is_locked('reposerver-request')
+
+
+def raise_disk_full(*_args) -> None:
+    """Write to a full disk"""
+    raise OSError(errno.ENOSPC, 'No space left on device')
+
+
+def test_request_that_cannot_be_saved_is_reported_as_failed(agent, monkeypatch) -> None:
+    """The reposerver knows at once that a request will not be processed (e.g. full disk). The agent forgets it: the sendings are
+    not delayed, and it is processed if it is received again"""
+    message = {'request': 'request-general-infos', 'request-id': 3}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_module.json, 'dump', raise_disk_full)
+        receive(agent, message)
+
+    response = agent.websocket.sent[-1]['response-to-request']
+    assert (response['request-id'], response['status']) == ('3', 'failed')
+    assert 'No space left on device' in response['error']
+    assert agent.request_queue.empty()
+    assert agent.active_requests == set()
+    assert not list(Path(agent.request_dir).iterdir())
+
+    process(agent, message)
+
+    assert agent.websocket.sent[-1]['response-to-request']['status'] == 'completed'
+
+
+def test_response_that_cannot_be_saved_is_sent(agent, monkeypatch) -> None:
+    """The response of a request that filled the disk is sent to the reposerver"""
+    monkeypatch.setattr(agent_module, 'Trigger', MagicMock())
+    agent.package_controller.summary = {'update': {'status': 'done'}}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent, 'save_request_response', raise_disk_full)
+        process(agent, {'request': 'request-all-packages-update', 'request-id': 3})
+
+    assert agent.websocket.sent[-1] == {
+        'response-to-request': {'request-id': '3', 'status': 'completed', 'summary': {'update': {'status': 'done'}}}
+    }
+    assert agent.active_requests == set()
+
+    # And not as an interrupted request afterwards
+    agent.send_remaining_requests_logs()
+
+    assert len(agent.websocket.sent) == 3
 
 
 def test_queued_requests_are_processed_under_the_request_lock(agent) -> None:

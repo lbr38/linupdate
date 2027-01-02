@@ -89,11 +89,12 @@ admin_unexclude() {
 }
 
 # Build a dummy package.
-# Usage: build_dummy_package <name> <version> <output directory>
+# Usage: build_dummy_package <name> <version> <output directory> [post-installation command]
 build_dummy_package() {
     local name="$1"
     local version="$2"
     local output_dir="$3"
+    local post_install="${4:-}"
     local build_dir
     build_dir=$(mktemp -d)
 
@@ -109,6 +110,10 @@ Architecture: all
 Maintainer: linupdate CI <ci@linupdate.invalid>
 Description: Dummy package used by linupdate CI tests
 EOF
+        if [ -n "$post_install" ]; then
+            printf '#!/bin/sh\n%s\n' "$post_install" > "${build_dir}/DEBIAN/postinst"
+            chmod 755 "${build_dir}/DEBIAN/postinst"
+        fi
         dpkg-deb --build "$build_dir" "${output_dir}/${name}_${version}_all.deb"
     else
         cat > "${build_dir}/dummy.spec" << EOF
@@ -121,6 +126,9 @@ BuildArch: noarch
 
 %description
 Dummy package used by linupdate CI tests
+
+${post_install:+%post}
+${post_install}
 
 %files
 EOF
@@ -279,6 +287,35 @@ test_check_updates() {
     assert_exclusions_restored
 }
 
+# In a terminal, linupdate displays an animation whose characters do not exist in all the locales
+test_terminal_without_utf8() {
+    local output
+
+    # Run in a pseudo-terminal, whose output is printed
+    # shellcheck disable=SC2086
+    output=$(LC_ALL=C TERM=xterm python3 -c 'import os, pty, sys; sys.exit(os.WEXITSTATUS(pty.spawn(sys.argv[1:])))' $LINUPDATE_CMD --check-updates < /dev/null 2>&1) \
+        || fail "linupdate failed in a terminal without UTF-8: ${output}"
+    echo "$output"
+
+    grep -q "Running" <<< "$output" || fail "linupdate has not been run in a terminal, its status is not displayed"
+    if grep -q "Traceback" <<< "$output"; then
+        fail "unexpected Python traceback in a terminal without UTF-8"
+    fi
+}
+
+# All the packages having an update available must be listed, the excluded ones too
+test_check_updates_lists_packages() {
+    local output
+
+    output=$(linupdate --check-updates 2>&1)
+    echo "$output"
+
+    for package in linupdate-ci-excluded linupdate-ci-major linupdate-ci-minor; do
+        grep -q "$package" <<< "$output" || fail "${package} is not listed by --check-updates"
+    done
+    echo "Assertion OK: all the packages to update are listed"
+}
+
 # --dry-run must not change anything, even when ignoring exclusions
 test_dry_run() {
     local before
@@ -336,6 +373,87 @@ test_full_update_keeps_admin_exclusions() {
 
     assert_version linupdate-ci-held 1.0
     assert_exclusions_restored
+}
+
+# State of the package database, compared by the reposerver agent to detect the packages changes ('None' during a transaction)
+package_database_state() {
+    (cd /opt/linupdate && python3 -c 'from src.controllers.package.package import Package; print(Package().get_database_state())')
+}
+
+# Last event of the packages history, as the reposerver agent sends it
+last_package_event() {
+    (cd /opt/linupdate && python3 -c 'from src.controllers.package.package import Package; package = Package(); print(package.parse_history(package.get_history(), None)[-1])') | tail -n 1
+}
+
+# The reposerver agent detects the packages changes with the files of the package database, whatever the tool that made
+# them: the paths of these files and of their locks depend on the distribution
+test_packages_changes_detection() {
+    local dir
+    local before
+    local state
+    local event
+    local pid
+
+    dir=$(mktemp -d)
+    build_dummy_package linupdate-ci-slow 1.0 "$dir" "sleep 15"
+
+    before=$(package_database_state)
+    [[ "$before" == *"/var/lib/"* ]] || fail "package database not found: ${before}"
+
+    # Queries do not change the state
+    linupdate --check-updates
+    if [ "$OS_FAMILY" = "debian" ]; then
+        apt-get update -y
+        apt-get --simulate dist-upgrade > /dev/null
+        dpkg -l > /dev/null
+    else
+        dnf makecache
+        dnf history list > /dev/null
+        rpm -qa > /dev/null
+    fi
+    state=$(package_database_state)
+    [ "$state" = "$before" ] || fail "state of the package database changed by queries: ${before} => ${state}"
+    echo "Assertion OK: state of the package database not changed by queries"
+
+    # Slow transaction, without apt or dnf
+    if [ "$OS_FAMILY" = "debian" ]; then
+        dpkg -i "$dir"/*.deb &
+    else
+        rpm -U "$dir"/*.rpm &
+    fi
+    pid=$!
+
+    for _ in $(seq 1 50); do
+        state=$(package_database_state)
+        [ "$state" != "None" ] || break
+        sleep 0.1
+    done
+    [ "$state" = "None" ] || fail "transaction in progress not detected: ${state}"
+    echo "Assertion OK: transaction in progress detected"
+
+    wait "$pid"
+    state=$(package_database_state)
+    if [ "$state" = "None" ] || [ "$state" = "$before" ]; then
+        fail "installation not detected: ${before} => ${state}"
+    fi
+    echo "Assertion OK: installation detected"
+
+    # The last transaction must be in the history sent to the reposerver
+    before="$state"
+    if [ "$OS_FAMILY" = "debian" ]; then
+        apt-get purge -y linupdate-ci-slow
+    else
+        dnf remove -y linupdate-ci-slow
+    fi
+    state=$(package_database_state)
+    if [ "$state" = "None" ] || [ "$state" = "$before" ]; then
+        fail "removal not detected: ${before} => ${state}"
+    fi
+    event=$(last_package_event)
+    grep -q "linupdate-ci-slow" <<< "$event" || fail "last transaction not found in the packages history, last event: ${event}"
+    echo "Assertion OK: removal detected, last event of the history: ${event}"
+
+    rm -rf "$dir"
 }
 
 test_register_with_environment() {
@@ -555,7 +673,11 @@ run_test "wait for the package manager lock" test_package_lock_wait
 
 run_test "check updates" test_check_updates
 
+run_test "check updates in a terminal without UTF-8" test_terminal_without_utf8
+
 run_test "setup CI repository with dummy packages" setup_ci_repository
+
+run_test "list all the packages to update" test_check_updates_lists_packages
 
 run_test "dry run does not update anything" test_dry_run
 
@@ -570,6 +692,8 @@ assert_exclusions_restored
 run_test "update all packages" test_full_update_keeps_admin_exclusions
 
 run_test "remove CI repository and dummy packages" remove_ci_repository
+
+run_test "detect packages changes" test_packages_changes_detection
 
 #
 # Reposerver module

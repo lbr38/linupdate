@@ -8,6 +8,9 @@ addFilter("E: dir-or-file-in-opt")
 addFilter("E: use-tmp-in-%pre")
 addFilter("E: use-tmp-in-%post")
 
+# Script run by needrestart, which marks its own ones the same way
+addFilter("E: executable-marked-as-config-file /etc/needrestart/restart.d/linupdate.service")
+
 # Summary and description of the spec file
 addFilter("E: summary-too-long")
 addFilter("E: description-line-too-long")

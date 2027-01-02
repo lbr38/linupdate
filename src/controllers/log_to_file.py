@@ -2,6 +2,7 @@
 
 """Context manager copying stdout and exceptions to a log file."""
 
+import contextlib
 import traceback
 import sys
 import threading
@@ -16,6 +17,9 @@ class LogToFile:
     sys.stdout is replaced for the whole process, but only what the thread that entered the context prints is copied
     to the log file: the output of the other threads (e.g. the reposerver agent websocket while a request runs) is
     only printed.
+
+    What cannot be written to the log file (full disk) is only printed: what is logged (e.g. the update of a package) must not be
+    interrupted.
     """
     def __init__(self, filename) -> None:
         # Closed in __exit__
@@ -30,20 +34,26 @@ class LogToFile:
     def __exit__(self, exc_type, exc_value, tb) -> None:
         sys.stdout = self.stdout
         if exc_type is not None:
-            self.file.write(traceback.format_exc())
-        self.file.close()
+            self.write_to_file(traceback.format_exc())
+        with contextlib.suppress(OSError):
+            self.file.close()
 
     def write(self, data) -> None:
         """Write data to the log file (only from the thread that entered the context) and to the original stdout."""
         if threading.get_ident() == self.thread_id:
+            self.write_to_file(data)
+        self.stdout.write(data)
+
+    def write_to_file(self, data) -> None:
+        """Write data to the log file, if it is possible."""
+        with contextlib.suppress(OSError):
             self.file.write(data)
             self.file.flush()
-        self.stdout.write(data)
 
     def flush(self) -> None:
         """Flush the log file and the original stdout."""
         if threading.get_ident() == self.thread_id:
-            self.file.flush()
+            self.write_to_file('')
         self.stdout.flush()
 
     def get_content(self) -> TextIO:

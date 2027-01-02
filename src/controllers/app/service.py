@@ -17,6 +17,7 @@ from colorama import Fore, Style
 
 # Import classes
 from src.controllers.app.config import Config
+from src.controllers.app.service_stop import ServiceStop
 from src.controllers.module.module import Module
 from src.controllers.lock import Lock
 from src.controllers.linupdate_exception import LinupdateException
@@ -189,6 +190,9 @@ class Service:
 
         except Exception as e:
             print('[linupdate] General error: ' + str(e))
+
+            # systemd stops the agents at once when this process fails (e.g. configuration file that is not valid anymore)
+            ServiceStop.wait_for_update()
             sys.exit(1)
 
 
@@ -278,6 +282,11 @@ class Service:
 
         This function is called when the service receives a SIGTERM or SIGINT signal
         """
+        # The module agents receive it from systemd, then from the service: a second signal would interrupt their end, with an error
+        # in the log and temporary files left
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+
         print('Linupdate service received signal ' + str(sig) + '. Stopping all child processes...')
 
         try:

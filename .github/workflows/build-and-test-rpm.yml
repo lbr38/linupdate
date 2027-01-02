@@ -243,3 +243,56 @@ jobs:
       - name: Print the service journal
         if: always()
         run: docker exec linupdate-systemd journalctl -u linupdate --no-pager --all || true
+
+  # Run the integration tests of the Ansible collection (https://github.com/lbr38/linupdate-ansible) with the built package
+  ansible-tests:
+    name: Ansible collection tests on ${{ matrix.name }}
+    needs:
+      - build-rpm
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Containers provided by ansible-test, they depend on the version of ansible-core
+        include:
+          - name: Fedora 44
+            container: fedora44
+    env:
+      # ansible-test requires the collection to be in this directory
+      COLLECTION_DIR: ansible_collections/lbr38/linupdate
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Get linupdate version
+        run: echo "VERSION=$(cat ${GITHUB_WORKSPACE}/version)" >> $GITHUB_ENV
+
+      - name: Checkout the Ansible collection
+        uses: actions/checkout@v6
+        with:
+          repository: lbr38/linupdate-ansible
+          path: ${{ env.COLLECTION_DIR }}
+
+      # Download builded package artifact
+      - name: Download artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: linupdate-test-build-${{ env.VERSION }}.noarch.rpm
+          path: ${{ env.COLLECTION_DIR }}/tests/integration/targets/setup_linupdate/files
+
+      - name: Install Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install ansible-core
+        run: pip install "ansible-core==2.22.*"
+
+      # Test the built package instead of the last released one
+      - name: Configure the tested package
+        run: |
+          echo "linupdate_package: linupdate-test-build-${{ env.VERSION }}.noarch.rpm" > ${COLLECTION_DIR}/tests/integration/integration_config.yml
+
+      - name: Run integration tests
+        working-directory: ${{ env.COLLECTION_DIR }}
+        run: ansible-test integration --docker ${{ matrix.container }} --color -v

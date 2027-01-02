@@ -5,9 +5,11 @@
 # Import libraries
 import os
 import fcntl
+import struct
 import time
 import threading
 from pathlib import Path
+from typing import Optional
 
 # Import classes
 from src.controllers.status import update_status, save_status, restore_status
@@ -132,5 +134,37 @@ class Lock:
             return False
         except BlockingIOError:
             return True
+        finally:
+            os.close(fd)
+
+
+    @classmethod
+    def is_posix_locked(cls, path: str, exclusive_only: bool = True) -> bool:
+        """Return True if another process holds a POSIX lock on the file, see get_posix_lock_owner()"""
+        return cls.get_posix_lock_owner(path, exclusive_only) is not None
+
+
+    @staticmethod
+    def get_posix_lock_owner(path: str, exclusive_only: bool = True) -> Optional[int]:
+        """Return the PID of another process that holds a POSIX lock on the file, if any: an exclusive one, as apt, dpkg and rpm do
+        during a transaction, or any lock if exclusive_only is False
+
+        The lock is only tested (F_GETLK), never taken: a package manager started at the same time would fail
+        """
+        # struct flock: l_type, l_whence, l_start, l_len (0: up to the end of the file), l_pid, then the padding of the structure
+        flock_format = 'hhqqi0q'
+
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return None
+
+        try:
+            # A shared lock could be taken unless another process holds an exclusive one, an exclusive lock unless it holds any lock
+            request = struct.pack(flock_format, fcntl.F_RDLCK if exclusive_only else fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+            lock_type, _, _, _, pid = struct.unpack(flock_format, fcntl.fcntl(fd, fcntl.F_GETLK, request))
+            return pid if lock_type != fcntl.F_UNLCK else None
+        except OSError:
+            return None
         finally:
             os.close(fd)

@@ -12,7 +12,7 @@ from rich.console import Console
 from colorama import Fore, Style
 
 # Import classes
-from src.controllers.logging import StreamToLogger
+from src.controllers.logging import StreamToLogger, replace_unprintable_characters
 from src.controllers.app.app import App
 from src.controllers.app.config import Config
 from src.controllers.args import Args
@@ -149,8 +149,11 @@ def main() -> None:
     # Exit with exit code and logfile for email report
     my_exit.clean_exit(exit_code, send_mail, reboot, logfile)
 
+# Before the status is created: it displays such characters, and copies there what is printed
+replace_unprintable_characters()
+
 # Run main function
-console = Console(file=sys.__stdout__)
+console = Console(file=sys.stdout)
 
 # Create status and register it with StatusManager
 rich_status = console.status("Running...")

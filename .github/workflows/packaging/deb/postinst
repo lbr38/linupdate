@@ -57,6 +57,13 @@ if [ -f "/usr/bin/systemctl" ];then
         \cp /opt/linupdate/templates/linupdate.systemd.template /lib/systemd/system/linupdate.service
     fi
 
+    # Add the options missing in the unit file of linupdate < 3.19.0, the values of the other ones may have been customized
+    for option in "RestartSec=60" "Restart=on-failure" "TimeoutStopSec=900" "ExecStop=-/opt/linupdate/service.py wait-for-update"; do
+        if ! grep -q "^${option%=*}[ =]" /lib/systemd/system/linupdate.service;then
+            sed -i "/^ExecStart[ =]/a ${option}" /lib/systemd/system/linupdate.service
+        fi
+    done
+
     chmod 550 "$SERVICE"
     chown root:root "$SERVICE"
 
